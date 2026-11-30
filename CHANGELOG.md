@@ -9,6 +9,284 @@ All notable changes to this project will be documented in this file.
   Evil's commands inserted a newline the shell never saw, which put the
   buffer and the terminal cursor out of step.
 
+## [0.68.0] — 2026-11-30
+
+### Changed
+- Acknowledging a `done` or `error` program status keeps the root record of
+  a program still reporting its status with OSC 7501 as `idle`, with its app
+  and title, instead of dropping it, so `(ghostel-status-app "")` names an
+  agent waiting at its prompt.  `ghostel-program-status-functions` gets that
+  `idle` record as NEW where it got nil.
+- A new prompt or the process exit drops `idle` program status records too.
+- `ghostel-shell` defaults to the same shell as `M-x shell`: it checks
+  `explicit-shell-file-name`, `ESHELL`, and `SHELL` before falling back to
+  `shell-file-name`.
+
+### Fixed
+- Kitty image rows align to the text baseline, avoiding extra row height
+  when Emacs rounds the centered image ascent differently from the font's.
+- Kitty image downscaling uses `stb_image_resize2` to preserve uniform
+  colors at ratios where the old resizer produced uneven brightness.
+
+## [0.67.0] — 2026-11-25
+
+### Added
+- Releases ship `x86_64-linux-musl` and `aarch64-linux-musl` modules, and
+  the native module installer selects them on musl-based Linux such as
+  Alpine and Chimera, where the glibc module fails to load.  They require
+  musl 1.2.5 or newer.
+
+### Changed
+- libghostty bumped to libghostty-vt 1.0.2 (2026-11-24).
+- In Emacs mode the mouse wheel goes to a fullscreen program that tracks
+  the mouse, as in semi-char mode.
+- `ghostel-status-auto-acknowledge` defaults to `seen`: `done` and `error`
+  records are dropped as soon as the terminal is the buffer you look at,
+  not only when you send it input.  Set it to `input` for the previous
+  behavior.
+
+### Fixed
+- `ghostel-project` called from a terminal of another project starts
+  a terminal in the chosen project instead of staying in the current one.
+- `consult-ghostel-project` run from `project-switch-project` lists the
+  terminals of the chosen project instead of the current one.  Outside a
+  project it prompts for one, like `consult-project-buffer`.
+- Prompt navigation (`ghostel-next-prompt`, `ghostel-previous-prompt`,
+  imenu) treats a multi-line or wrapped prompt as one prompt and lands
+  on its input line, not at the end of its first line.
+- In zsh with a theme that sets its prompt last in `precmd`, such as
+  powerlevel10k, a prompt redrawn after a resize or an asynchronous
+  update is still found by prompt navigation and imenu.
+- With `display-line-numbers-mode` on, mouse events reach a program
+  that tracks the mouse at the cell under the pointer, not as many
+  cells to the right as the line numbers are wide.
+- A terminal resized while a window with another font size or display
+  scale is selected, such as on another frame, gets the cell dimensions
+  of the window it is shown in.
+- Growing a terminal's columns without reflow no longer crashes Emacs.
+- Resizing a terminal's columns no longer leaves stale rows of a wrapped
+  prompt behind when the shell redraws it.
+
+## [0.66.0] — 2026-11-16
+
+### Added
+- `ghostel-update-buffer-name` renames a buffer by
+  `ghostel-buffer-name-function` on request, for a name function that
+  reads more than the title and the directory.
+
+### Changed
+- Kitty graphics are rendered by the native row renderer, with support
+  for layered images, transparency, Unicode placeholders, cropping, and
+  scrollback.
+- `ghostel-cell-pixel-scale` accepts `auto` or a positive integer.
+  Automatic detection rounds the frame's backing scale up to an integer;
+  images use the same pixel multiplier as terminal size reports.
+- `ghostel-set-password-pid` returns the tty it found, or nil, so a
+  caller can call it again until the process has one.
+
+### Fixed
+- `ghostel ssh` works from shells Ghostel did not start.
+- Kitty graphics work with Emacs builds that support PPM but not PNG.
+- With the native PTY, a terminal kept after its process exited no
+  longer asks for a password when another program's prompt appears on
+  the tty it used.
+
+## [0.65.0] — 2026-11-14
+
+### Added
+- `ghostel-end-terminal` ends a bridged terminal whose other side is
+  gone: its buffer stays as a read-only snapshot.
+- `ghostel-last-prompt` returns the newest prompt marked with OSC 133.
+- `ghostel-set-password-pid` detects password prompts on the tty of
+  another process, for a program behind a local relay or multiplexer
+  such as `zmx attach`, or in a bridged terminal whose program runs on
+  this machine.
+- A `file://` OSC 8 link with a `#23`, `#L23`, `#L23C5` or `#L23-L42`
+  fragment opens the file at that line, marking a line range as the
+  region.
+- `ghostel-set-program-status` replaces a terminal's program status
+  records (OSC 7501) as a whole, for a bridged terminal whose far end
+  keeps them; with QUIET none of the changes notifies.  Binding
+  `ghostel-status-inhibit-notify` silences `ghostel-status-notify` and
+  notifiers built on `ghostel-status-attention-p`.
+- `ghostel-status-label` returns the label the mode line would show for
+  status records outside a buffer, such as a multiplexer's detached
+  sessions.
+
+### Changed
+- `ghostel-make-terminal` takes keywords.  `:size`, a cons
+  `(COLS . ROWS)`, replaces the arguments ROWS and COLS.  `:send`,
+  `:resize` and `:send-files` are the client's functions and replace the
+  variables `ghostel-pty-out-function`, `ghostel-resize-function` and
+  `ghostel-send-files-function`.  Sizes are a cons `(COLS . ROWS)`
+  throughout, also for `ghostel-set-size` and the `:resize` function.
+- `ghostel-snapshot-restore` is now `ghostel-restore-snapshot`.
+- `ghostel-project-buffer-list` takes an optional project.
+- `ghostel-project` switches to the project's most recently used
+  terminal as scoped by `ghostel-project-buffer-scope`, so it also finds
+  a terminal that was `cd`'d into the project.
+
+### Fixed
+- An Emacs input method such as `chinese-py` composes in a bridged
+  terminal, whose buffer was read-only.
+- A buffer reused for a new terminal leaves its copy, Emacs or line
+  mode, and a reused bridged buffer is no longer left writable.
+- `ghostel-status-indicator-mode` no longer shows doubled percent
+  signs, as in "42%%".
+- A terminal kept after its process exited no longer has mouse tracking
+  or focus reporting on, so the wheel scrolls and clicks select.
+- A terminal kept after its process exited no longer asks for a password
+  when another program's prompt appears on the tty it used.
+- Mouse reports in SGR-Pixels mode (DEC mode 1016) carry pixel
+  coordinates, the centre of the cell under the pointer.  They carried
+  cell indices, so programs using the mode saw every click in the top
+  left corner.  A mouse position outside the grid, in a window larger
+  than the terminal, is reported at the nearest cell.
+
+## [0.64.0] — 2026-11-11
+
+### Added
+- Functions for packages that bridge a terminal running elsewhere, such
+  as a multiplexer's: `ghostel-make-terminal` makes a terminal without a
+  process, `ghostel-write-output` writes its output, `ghostel-set-size`
+  gives it the size decided elsewhere, and `ghostel-terminal-size` and
+  `ghostel-window-size` return the terminal's size and the size its
+  windows fit.  `ghostel-set-directory` and `ghostel-set-command-running`
+  tell a terminal what a client learns without OSC 7 and OSC 133, and
+  `ghostel-theme-colors` returns the colors of ghostel's faces.
+- `ghostel-fit-window` sizes a window's terminal to its windows.
+- `ghostel-ensure-module` loads the native module for a command that
+  makes terminals, offering to install it, and signals a `user-error`
+  when none is loaded.
+- `ghostel-send-string` takes a second argument for bytes that do not
+  count as typed.
+- `ghostel-buffer-focused-p`, `ghostel-local-host-p`,
+  `ghostel-find-buffer-by-identity` and `ghostel-next-instance` are
+  public; their `ghostel--` names are obsolete aliases, as is
+  `ghostel--desired-size` for `ghostel-window-size`.
+
+### Changed
+- A `ghostel-inhibit-anchor-functions` function can return `keep-point`
+  to let the viewport follow the output while point stays where it is.
+
+### Fixed
+- A buffer reused for a new terminal kept the prompt positions of its
+  previous one.
+- Line-mode input wider than the terminal wraps onto further screen lines.
+  It ran off the window edge, out of view.
+- Without shell integration, line mode started its input at the far
+  side of the padding after an empty prompt, before a right prompt or
+  border, instead of at the cursor.
+- Line mode hides an autosuggestion the program drew after the cursor,
+  such as Claude Code's, while the input is non-empty.  Typing pushed it
+  to the right of the input.
+- In line mode the text after the input, such as an app's status rows,
+  is read-only, and `kill-line` and `move-end-of-line` stop at the end of
+  the input.  `C-k` deleted the app's text and joined its rows.
+- evil-ghostel operators in line mode edit only the input; `dd` and `cc`
+  act on the input's current line, and `$` stops at the input's end.
+  Operators reaching past the input deleted the app's text.
+- evil-ghostel: normal-state point below the cursor's row follows the
+  output, keeping its row offset and column, instead of drifting into
+  the scrollback.
+- evil-ghostel: normal-state point on the cursor's row no longer stops
+  following the output when the program draws two or more rows below
+  the cursor, such as a status area under its prompt.
+- evil-ghostel: `p` and `P` paste from the register chosen with `"`.
+  They pasted the latest yank.
+- evil-ghostel: turning `evil-ghostel-mode` off and on in normal state
+  restores the terminal-aware operators at once, not after the next
+  state change.
+- evil-ghostel: `evil-ghostel-toggle-send-escape` rejects a zero or
+  negative prefix.  It selected `auto`.
+
+## [0.63.0] — 2026-11-10
+
+### Added
+- `consult-ghostel-sources` and `consult-ghostel-project-sources` list the
+  sources of `consult-ghostel` and `consult-ghostel-project`, so other
+  packages can add one.
+- `ghostel-annotation-function` adds a buffer's own text to its
+  annotation in the buffer pickers.
+
+### Changed
+- XTVERSION queries (`CSI > q`) are answered as `ghostty 1.4.0` when
+  `ghostel-term` is `xterm-ghostty`, and as `libghostty` otherwise.  Claude
+  Code then draws images in graphical frames without
+  `CLAUDE_CODE_FORCE_TERMINAL_IMAGES=1`.
+- `TERM_PROGRAM_VERSION` is now `1.4.0`.
+
+### Fixed
+- A paste reaches `ghostel-pty-out-function` in one call.  Its brackets
+  and text were separate calls, and over a slow link zsh ended the paste
+  early and ran the pasted lines.
+- Interactive commands such as `ghostel` and `ghostel-compile` signal a
+  `user-error` when the native module is missing or stale and was not
+  installed.  They carried on and failed with a void-function error after
+  creating buffers.
+- Before Emacs 31, a terminal shown in a window that is not selected, e.g.
+  with `display-buffer`, was not scrolled to its last row.
+- Before Emacs 31, showing a terminal on a TTY frame with `display-buffer`
+  turned character composition off in the calling buffer instead of the
+  terminal's.
+
+## [0.62.0] — 2026-11-07
+
+### Added
+- `ghostel-control-mode-function` receives tmux control mode (`tmux -CC`)
+  found in a terminal's output, for packages that show tmux panes as buffers.
+- `ghostel-send-files-function` receives the files dropped on a terminal
+  or pasted into it with `yank-media`, for clients whose terminal runs on
+  another machine.
+- Release binaries carry a GitHub artifact attestation.  Check a download
+  with `gh attestation verify <file> --repo dakra/ghostel`.
+
+### Changed
+- libghostty bumped to libghostty-vt 1.0.0 (2026-11-06).  Parsing is
+  faster, and `ghostel-max-scrollback` holds up to 30% more rows of styled
+  output.  Kitty images placed at the cursor after shrinking the window
+  are drawn again.
+- Building the native module now accepts any Zig 0.17.x.
+
+### Fixed
+- evil-ghostel: `i` or `a` with point inside the prompt on the cursor's
+  row left the caret in the prompt until the next keystroke, and made
+  bash ring the bell.  Insert now starts at the input start.
+  Closes [#788](https://github.com/dakra/ghostel/issues/788).
+- On a soft-wrapped row, text up to a `$`, `#`, `%` or `>` was taken for
+  a prompt: `C-a` in copy and Emacs mode and evil-ghostel's `^`, `I` and
+  operators stopped after it instead of at the row's start.
+- evil-ghostel: with fish before 4.3, `i`, `a` and `x` left of the cursor
+  acted at the cursor, because typed text stayed marked as prompt.
+
+## [0.61.0] — 2026-11-05
+
+### Added
+- Terminals can run without a process, for clients that bridge a remote
+  terminal such as a multiplexer.  `ghostel-pty-out-function` receives
+  the outbound bytes, `ghostel-resize-function` receives size requests,
+  and `ghostel-snapshot-restore` loads a libghostty snapshot.
+
+### Changed
+
+- A terminal shown in two windows kept the smaller window's size after
+  that window switched buffer or was deleted.
+
+### Fixed
+- Emacs crashed on Linux when a terminal first rendered: password-mode
+  detection overflowed the stack.
+  Closes [#780](https://github.com/dakra/ghostel/issues/780).
+- A terminal whose shell exited while a background job kept the PTY open,
+  such as `sleep 30 &` followed by `C-d`, stayed open until the job ended.
+  Closes [#776](https://github.com/dakra/ghostel/issues/776).
+- An OSC 8 hyperlink URI that is not valid UTF-8, such as a CJK path cut
+  mid-character, aborted every redraw with
+  `wrong-type-argument utf-8-string-p`.  The same applied to OSC 7
+  directories, OSC 52 payloads, notifications and comint filter links.
+  Closes [#775](https://github.com/dakra/ghostel/issues/775).
+- Terminating a native PTY child could signal an unrelated process that
+  had reused the child's PID.
+
 ## [0.60.0] — 2026-10-29
 
 ### Added

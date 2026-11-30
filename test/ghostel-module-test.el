@@ -822,7 +822,11 @@ in-process so no Emacs restart is needed."
           (cl-letf (((symbol-function 'ghostel--module-directory)
                      (lambda () (file-name-as-directory tmp)))
                     ((symbol-function 'module-load)
-                     (lambda (path) (push path load-calls)))
+                     (lambda (path)
+                       (push path load-calls)
+                       (provide 'ghostel-module)))
+                    ((symbol-function 'ghostel--check-module-version)
+                     #'ignore)
                     ;; Simulate a successful install: rewrite the sidecar
                     ;; to the current minimum, leaving the .so in place.
                     ((symbol-function 'ghostel--ensure-module)
@@ -838,8 +842,63 @@ in-process so no Emacs restart is needed."
       (delete-directory tmp t)
       (when saved-new
         (fset 'ghostel--new saved-new))
+      (if had-feat
+          (cl-pushnew 'ghostel-module features)
+        (setq features (delq 'ghostel-module features))))))
+
+(defun ghostel-test--load-module-skipped-install (stale-sidecar &optional loader)
+  "Run `ghostel--load-module' with PROMPT-USER and a skipped install.
+With STALE-SIDECAR the module file exists with an old sidecar,
+otherwise no module file exists.  LOADER, if non-nil, is called instead.
+Return the signaled error, or nil."
+  (let* ((tmp (make-temp-file "ghostel-test-skip-install" t))
+         (ghostel--minimum-module-version "0.25.0")
+         (ensure-calls nil)
+         (had-feat (featurep 'ghostel-module))
+         (saved-new (and (fboundp 'ghostel--new)
+                         (symbol-function 'ghostel--new))))
+    (unwind-protect
+        (progn
+          (setq features (delq 'ghostel-module features))
+          (when saved-new
+            (fmakunbound 'ghostel--new))
+          (when stale-sidecar
+            (with-temp-file (expand-file-name
+                             (concat "ghostel-module" module-file-suffix) tmp)
+              (insert "stub"))
+            (ghostel--write-module-sidecar-version tmp "0.20.0"))
+          (cl-letf (((symbol-function 'ghostel--module-directory)
+                     (lambda () (file-name-as-directory tmp)))
+                    ((symbol-function 'module-load)
+                     (lambda (&rest _) (error "Unexpected module-load")))
+                    ((symbol-function 'ghostel--ensure-module)
+                     (lambda (dir) (push dir ensure-calls) nil))
+                    ((symbol-function 'display-warning) #'ignore))
+            (prog1 (condition-case err
+                       (progn (if loader
+                                  (funcall loader)
+                                (ghostel--load-module t))
+                              nil)
+                     (user-error err))
+              (should (equal 1 (length ensure-calls))))))
+      (delete-directory tmp t)
+      (when saved-new
+        (fset 'ghostel--new saved-new))
       (when had-feat
         (cl-pushnew 'ghostel-module features)))))
+
+(ert-deftest ghostel-test-load-module-signals-when-missing-install-skipped ()
+  "Interactive entry signals `user-error' when a missing module stays missing."
+  (should (ghostel-test--load-module-skipped-install nil)))
+
+(ert-deftest ghostel-test-load-module-signals-when-stale-install-skipped ()
+  "Interactive entry signals `user-error' when a stale module is not replaced."
+  (should (ghostel-test--load-module-skipped-install t)))
+
+(ert-deftest ghostel-test-ensure-module-offers-install-then-signals ()
+  "`ghostel-ensure-module' offers the install and signals without a module."
+  (should (ghostel-test--load-module-skipped-install
+           nil #'ghostel-ensure-module)))
 
 (ert-deftest ghostel-test-load-module-prompts-when-loaded-but-stale ()
   "Stale already-loaded module triggers a prompt at interactive entry.
@@ -1038,6 +1097,15 @@ both the .so/.dylib and ghostel-module.version next to it."
   (let ((system-configuration "aarch64-unknown-linux-gnu")
         (system-type 'gnu/linux))
     (should (equal (ghostel--module-platform-tag) "aarch64-linux"))))
+
+(ert-deftest ghostel-test-platform-tag-detects-musl ()
+  "Test that musl Linux builds get a `linux-musl' tag."
+  (let ((system-configuration "x86_64-chimera-linux-musl")
+        (system-type 'gnu/linux))
+    (should (equal (ghostel--module-platform-tag) "x86_64-linux-musl")))
+  (let ((system-configuration "aarch64-alpine-linux-musl")
+        (system-type 'gnu/linux))
+    (should (equal (ghostel--module-platform-tag) "aarch64-linux-musl"))))
 
 (ert-deftest ghostel-test-platform-tag-detects-freebsd ()
   "Test that FreeBSD builds get a `freebsd' tag."

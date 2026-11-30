@@ -7,6 +7,10 @@
 ;;; Code:
 
 (require 'ghostel-test-helpers)
+(require 'image)
+
+(defvar image-types)
+(defvar ghostel--kitty-image-cache)
 
 (ert-deftest ghostel-test-create ()
   "Test terminal creation and basic properties."
@@ -221,6 +225,64 @@ has been rendered."
       (should (equal "\e[6;23;9t\e[4;575;720t\e[8;25;80t"
                      (apply #'concat (nreverse replies)))))))
 
+(defun ghostel-test--mouse-presses (modes cells &optional cell-size)
+  "Return the concatenated reports for left presses at CELLS.
+CELLS is a list of (COL . ROW).  MODES is written first to an 80x25
+terminal whose cells are CELL-SIZE, a cons (WIDTH . HEIGHT) in pixels,
+one pixel square when nil."
+  (let ((term (ghostel--new 25 80 1000))
+        (ghostel--process 'fake-process)
+        (replies nil))
+    (cl-letf (((symbol-function 'process-send-string)
+               (lambda (_process string) (push string replies))))
+      (when cell-size
+        (ghostel--set-size term 25 80 (car cell-size) (cdr cell-size)))
+      (ghostel--write-vt term modes)
+      (dolist (cell cells)
+        (ghostel--mouse-event term 0 1 (cdr cell) (car cell) 0))
+      (apply #'concat (nreverse replies)))))
+
+(ert-deftest ghostel-test-mouse-report-cells ()
+  "SGR mouse reports carry 1-based cells whatever the cell size in pixels."
+  :tags '(native)
+  (should (equal "\e[<0;1;1M\e[<0;41;11M\e[<0;80;25M"
+                 (ghostel-test--mouse-presses
+                  "\e[?1000h\e[?1006h" '((0 . 0) (40 . 10) (79 . 24))
+                  '(9 . 20))))
+  (should (equal "\e[32;41;11M"
+                 (ghostel-test--mouse-presses
+                  "\e[?1000h\e[?1015h" '((40 . 10)) '(9 . 20)))))
+
+(ert-deftest ghostel-test-mouse-report-after-column-mode-switch ()
+  "Mouse reports keep their cells when DECCOLM widens the grid in-band."
+  :tags '(native)
+  (should (equal "\e[<0;11;6M\e[<0;132;6M"
+                 (ghostel-test--mouse-presses
+                  "\e[?40h\e[?3h\e[?1000h\e[?1006h" '((10 . 5) (131 . 5))))))
+
+(ert-deftest ghostel-test-mouse-report-pixels ()
+  "SGR-Pixels mouse reports carry the pixel at the centre of the cell."
+  :tags '(native)
+  (should (equal "\e[<0;4;10M\e[<0;364;210M\e[<0;715;490M"
+                 (ghostel-test--mouse-presses
+                  "\e[?1000h\e[?1006h\e[?1016h" '((0 . 0) (40 . 10) (79 . 24))
+                  '(9 . 20))))
+  ;; A one-pixel cell reports itself.
+  (should (equal "\e[<0;40;10M"
+                 (ghostel-test--mouse-presses
+                  "\e[?1000h\e[?1006h\e[?1016h" '((40 . 10))))))
+
+(ert-deftest ghostel-test-mouse-report-clamps-to-grid ()
+  "A mouse position outside the grid reports the nearest cell."
+  :tags '(native)
+  (should (equal "\e[<0;80;25M\e[<0;1;1M"
+                 (ghostel-test--mouse-presses
+                  "\e[?1000h\e[?1006h" '((85 . 30) (-1 . -1)) '(9 . 20))))
+  (should (equal "\e[<0;715;490M\e[<0;4;10M"
+                 (ghostel-test--mouse-presses
+                  "\e[?1000h\e[?1006h\e[?1016h" '((85 . 30) (-1 . -1))
+                  '(9 . 20)))))
+
 (defmacro ghostel-test--with-resize-stubs (size &rest body)
   "Run BODY with resize stubs returning SIZE for process window size."
   (declare (indent 1))
@@ -283,6 +345,23 @@ has been rendered."
         (ghostel-test--with-resize-stubs '(120 . 40)
 		  (ghostel--adjust-size 'fake-window))
         (should-not set-size-called)))))
+
+(ert-deftest ghostel-test-resize-function-replaces-set-size ()
+  "Without a process, `ghostel--resize-function' receives the fitted size."
+  (with-temp-buffer
+    (let ((ghostel--term 'fake)
+          (resized nil)
+          (received nil))
+      (setq-local ghostel--resize-function
+                  (lambda (size) (setq received size)))
+      (cl-letf (((symbol-function 'ghostel--set-size-with-cell-dims)
+                 (lambda (&rest _) (setq resized t)))
+                ((symbol-function 'ghostel--redraw-now)
+                 (lambda (_buffer) (setq resized t))))
+        (ghostel-test--with-resize-stubs '(120 . 40)
+          (ghostel--adjust-size 'fake-window)))
+      (should (equal '(120 . 40) received))
+      (should-not resized))))
 
 (ert-deftest ghostel-test-resize-force-same-dims-still-runs ()
   "Forced resize runs even when rows and cols are unchanged."
@@ -650,6 +729,166 @@ state from the wrong buffer after feeding output to the native module."
       (ghostel--redraw term t)
       (should (string-match-p "\\`a.b$" (buffer-substring-no-properties
                                         (point-min) (line-end-position)))))))
+
+(defun ghostel-test--snapshot-fixture ()
+  "Return the snapshot bytes of ghostty's testdata at the pinned commit."
+  (with-temp-buffer
+    (insert-file-contents
+     (expand-file-name "fixtures/snapshot-unknown-records-v1.hex"
+                       (file-name-directory
+                        (locate-library "ghostel-terminal-test"))))
+    (apply #'unibyte-string
+           (mapcar (lambda (byte) (string-to-number byte 16))
+                   (split-string
+                    (replace-regexp-in-string "#.*" "" (buffer-string)))))))
+
+(ert-deftest ghostel-test-snapshot-restore ()
+  "A snapshot restores the screen and the terminal keeps accepting output."
+  :tags '(native)
+  (let ((term (ghostel--new 25 80 1000)))
+    (ghostel--restore-snapshot term (ghostel-test--snapshot-fixture))
+    (should (equal "B\n\nC" (ghostel--copy-all-text term)))
+    (ghostel--write-vt term "!")
+    (should (string-match-p "!" (ghostel--copy-all-text term)))))
+
+(ert-deftest ghostel-test-snapshot-restore-resets-renderer-image-cache ()
+  "Replacing the renderer also replaces its Kitty plans and Lisp cache."
+  :tags '(native)
+  (with-temp-buffer
+    (let ((term (ghostel--new 5 20 1000))
+          (image-types '(png))
+          (inhibit-read-only t))
+      (ghostel--set-size term 5 20 1 1)
+      (cl-letf (((symbol-function 'display-graphic-p) (lambda (&rest _) t))
+                ((symbol-function 'image-type-available-p) (lambda (type) (eq type 'png)))
+                ((symbol-function 'frame-scale-factor) (lambda (&rest _) 1.0))
+                ((symbol-function 'fontp) (lambda (&rest _) nil))
+                ((symbol-function 'default-font-width) (lambda () 1))
+                ((symbol-function 'default-font-height) (lambda () 1)))
+        (ghostel--write-vt term "\e_Ga=T,f=24,s=1,v=1,C=1,q=2;/wAA\e\\")
+        (ghostel-test--redraw term)
+        (let ((cache ghostel--kitty-image-cache)
+              (old-image (cadr (get-text-property 1 'display))))
+          (should (= (hash-table-count cache) 1))
+          (should (get-text-property 1 'ghostel-kitty))
+          (ghostel--restore-snapshot term (ghostel-test--snapshot-fixture))
+          (should-not (eq cache ghostel--kitty-image-cache))
+          (should (= (hash-table-count ghostel--kitty-image-cache) 0))
+          (ghostel-test--redraw term t)
+          ;; The fixture includes its own gray image, not the old red image.
+          (should (> (hash-table-count ghostel--kitty-image-cache) 0))
+          (should (get-text-property 1 'ghostel-kitty))
+          (should-not (equal (image-property old-image :data)
+                             (image-property (cadr (get-text-property 1 'display)) :data)))
+          (should (equal "B\n\nC" (ghostel--copy-all-text term))))))))
+
+(ert-deftest ghostel-test-snapshot-restore-applies-buffer-settings ()
+  "`ghostel-restore-snapshot' reapplies colors and schedules a full redraw."
+  :tags '(native)
+  (ghostel-test--with-terminal-buffer (buffer term 25 80 1000)
+    (let (applied)
+      (cl-letf (((symbol-function 'ghostel--apply-palette)
+                 (lambda (arg) (push arg applied)))
+                ((symbol-function 'ghostel--invalidate) #'ignore))
+        (ghostel-restore-snapshot (ghostel-test--snapshot-fixture)))
+      (should (equal (list term) applied))
+      (should ghostel--force-next-redraw))))
+
+(ert-deftest ghostel-test-snapshot-restore-read-only-buffer ()
+  "`ghostel-restore-snapshot' replaces a read-only buffer's text."
+  :tags '(native)
+  (ghostel-test--with-terminal-buffer (buffer term 25 80 1000)
+    (let ((inhibit-read-only t))
+      (insert "old"))
+    (setq buffer-read-only t)
+    (ghostel-restore-snapshot (ghostel-test--snapshot-fixture))
+    (should-not (string-match-p "old" (buffer-string)))
+    (should-not ghostel--repair-pending)))
+
+(ert-deftest ghostel-test-snapshot-restore-keeps-cell-size ()
+  "`ghostel-restore-snapshot' keeps the terminal's cell size in pixels."
+  :tags '(native)
+  (ghostel-test--with-terminal-buffer (buffer term 25 80 1000)
+    (let (sent)
+      (setq ghostel--pty-out-function (lambda (data) (push data sent)))
+      (cl-letf (((symbol-function 'default-font-width) (lambda () 9))
+                ((symbol-function 'ghostel--cell-height) (lambda () 18)))
+        (ghostel-restore-snapshot (ghostel-test--snapshot-fixture)))
+      (ghostel--write-vt term "\e[16t")
+      (should (equal "\e[6;18;9t" (car sent))))))
+
+(ert-deftest ghostel-test-snapshot-rejects-bad-data ()
+  "Anything but exactly one snapshot signals an error."
+  :tags '(native)
+  (let ((snapshot (ghostel-test--snapshot-fixture))
+        (term (ghostel--new 25 80 1000)))
+    (should-error (ghostel--restore-snapshot term "not a snapshot"))
+    (should-error (ghostel--restore-snapshot term (substring snapshot 0 100)))
+    (should-error (ghostel--restore-snapshot term (concat snapshot "tail")))))
+
+(ert-deftest ghostel-test-snapshot-restore-without-scrollback ()
+  "A terminal without scrollback drops the snapshot's history."
+  :tags '(native)
+  (let ((term (ghostel--new 25 80 0)))
+    (ghostel--restore-snapshot term (ghostel-test--snapshot-fixture))
+    (should (equal "C" (ghostel--copy-all-text term)))))
+
+(ert-deftest ghostel-test-snapshot-restore-keeps-own-scrollback-limit ()
+  "A restored terminal keeps the scrollback limit it was created with."
+  :tags '(native)
+  (let ((term (ghostel--new 25 80 1000)))
+    (ghostel--restore-snapshot term (ghostel-test--snapshot-fixture))
+    ;; The fixture's 2x2 terminal holds thousands of rows per page.
+    (dotimes (i 30000) (ghostel--write-vt term (format "line %d\r\n" i)))
+    (should (< (length (split-string (ghostel--copy-all-text term) "\n"))
+               10000))))
+
+(ert-deftest ghostel-test-init-buffer-clears-bridge-functions ()
+  "Reinitializing a buffer drops the functions of its previous bridge."
+  :tags '(native)
+  (ghostel-test--with-terminal-buffer (buffer term 25 80 1000)
+    (setq ghostel--pty-out-function #'ignore
+          ghostel--resize-function #'ignore
+          ghostel--send-files-function #'ignore)
+    (ghostel--init-buffer buffer 25 80)
+    (should-not ghostel--pty-out-function)
+    (should-not ghostel--resize-function)
+    (should-not ghostel--send-files-function)))
+
+(ert-deftest ghostel-test-pty-out-function-receives-output ()
+  "Outbound bytes reach `ghostel--pty-out-function' when there is no process."
+  :tags '(native)
+  (ghostel-test--with-terminal-buffer (buffer term 25 80 1000)
+    (let (sent)
+      (setq ghostel--pty-out-function (lambda (data) (push data sent)))
+      (ghostel--write-pty term "typed")
+      ;; A DA1 query is answered through the same hook.
+      (ghostel--write-vt term "\e[c")
+      (should (equal "typed" (car (last sent))))
+      (should (string-prefix-p "\e[?" (car sent)))
+      ;; The hook also counts as a live terminal for insert forwarding.
+      (ghostel--sync-read-only)
+      (should-not buffer-read-only))))
+
+(ert-deftest ghostel-test-paste-is-one-pty-write ()
+  "A paste reaches `ghostel--pty-out-function' in a single call."
+  :tags '(native)
+  (ghostel-test--with-terminal-buffer (buffer term 25 80 1000)
+    (let (sent)
+      (setq ghostel--pty-out-function (lambda (data) (push data sent)))
+      (ghostel--write-vt term "\e[?2004h")
+      (ghostel-paste-string "one\ntwo")
+      (should (equal '("\e[200~one\ntwo\e[201~") sent))
+      (setq sent nil)
+      (ghostel-paste-string "")
+      (should (equal '("\e[200~\e[201~") sent))
+      (setq sent nil)
+      (ghostel--write-vt term "\e[?2004l")
+      (ghostel-paste-string "one\ntwo")
+      (should (equal '("one\rtwo") sent))
+      (setq sent nil)
+      (ghostel-paste-string "")
+      (should-not sent))))
 
 (provide 'ghostel-terminal-test)
 ;;; ghostel-terminal-test.el ends here

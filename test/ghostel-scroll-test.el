@@ -199,6 +199,32 @@ SPEC is (BUFFER TERM ANCHORED-WINDOW HISTORY-WINDOW)."
       (funcall timer-fn)
       (should (= target (window-point))))))
 
+(ert-deftest ghostel-test-window-buffer-change-anchors-from-other-buffer ()
+  "Before Emacs 31 the hook anchors a window while another buffer is current."
+  (let ((orig-config (current-window-configuration))
+        (ghostel-buf (generate-new-buffer " *ghostel-test-wbc*"))
+        (other-buf (generate-new-buffer " *ghostel-test-wbc-other*"))
+        anchored)
+    (unwind-protect
+        (progn
+          (delete-other-windows)
+          (with-current-buffer ghostel-buf (ghostel-mode))
+          (let ((win (split-window)))
+            (set-window-buffer win ghostel-buf)
+            (cl-letf (((symbol-function 'ghostel--anchor-window)
+                       (lambda (window &rest _) (push window anchored))))
+              (with-current-buffer other-buf
+                (let ((emacs-major-version 30))
+                  (ghostel--window-buffer-change win))
+                (should (equal (list win) anchored))
+                (setq anchored nil)
+                (let ((emacs-major-version 31))
+                  (ghostel--window-buffer-change win))
+                (should-not anchored)))))
+      (set-window-configuration orig-config)
+      (kill-buffer ghostel-buf)
+      (kill-buffer other-buf))))
+
 (ert-deftest ghostel-test-minibuffer-exit-skips-replaced-window-buffer ()
   "A deferred minibuffer re-anchor only applies to the captured buffer."
   (let ((orig-config (current-window-configuration))
@@ -645,7 +671,8 @@ of the prompt row rather than at a line start."
   "`ghostel-inhibit-anchor-functions' vetoes anchoring per window.
 A non-nil-returning hook (honoring FORCE) leaves both point and the viewport
 put in semi-char mode, where the anchor would otherwise snap point to the live
-cursor and scroll to the bottom.  FORCE bypasses the veto."
+cursor and scroll to the bottom.  FORCE bypasses the veto.  A `keep-point'
+return scrolls the viewport and leaves point put."
   (let ((buf (generate-new-buffer " *ghostel-test-anchor-inhibit*"))
         (previous-buffer (window-buffer (selected-window))))
     (unwind-protect
@@ -680,7 +707,18 @@ cursor and scroll to the bottom.  FORCE bypasses the veto."
               ;; FORCE bypasses the veto: point snaps, viewport scrolls.
               (ghostel--anchor-window win t)
               (should (= (window-point win) ghostel--cursor-char-pos))
-              (should (> (window-start win) (point-min))))))
+              (should (> (window-start win) (point-min)))
+              ;; `keep-point': the viewport scrolls, point stays.
+              (let ((ghostel-inhibit-anchor-functions
+                     (list (lambda (_window _force) 'keep-point)))
+                    (bol (save-excursion (goto-char ghostel--cursor-char-pos)
+                                         (line-beginning-position))))
+                (goto-char bol)
+                (set-window-point win bol)
+                (set-window-start win (point-min) t)
+                (ghostel--anchor-window win)
+                (should (= (window-point win) bol))
+                (should (> (window-start win) (point-min)))))))
       (set-window-buffer (selected-window) previous-buffer)
       (kill-buffer buf))))
 

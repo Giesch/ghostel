@@ -76,6 +76,104 @@ not clobbered."
       (should-not (text-property-any (point-min) (point-max)
                                      'read-only t)))))
 
+(defun ghostel-test--line-wrap-positions ()
+  "Return the positions line mode breaks the input at, in order."
+  (sort (mapcar #'overlay-end
+                (seq-filter (lambda (ov) (overlay-get ov 'ghostel-line-wrap))
+                            (overlays-in (point-min) (point-max))))
+        #'<))
+
+(defmacro ghostel-test--with-line-wrap (cols rendered &rest body)
+  "Run BODY in line mode on a fake terminal of COLS columns showing RENDERED."
+  (declare (indent 2))
+  `(let ((buf (generate-new-buffer " *ghostel-test-line-wrap*")))
+     (unwind-protect
+         (with-current-buffer buf
+           (ghostel-mode)
+           (ghostel-test--insert-rendered ,rendered)
+           (let ((ghostel--term 'fake)
+                 (ghostel--process 'fake-proc))
+             (setq ghostel--term-cols ,cols)
+             (cl-letf (((symbol-function 'ghostel--alt-screen-p)
+                        (lambda (&rest _) nil))
+                       ((symbol-function 'ghostel--write-pty) #'ignore)
+                       ((symbol-function 'ghostel--redraw) #'ignore)
+                       ((symbol-function 'ghostel--invalidate) #'ignore)
+                       ((symbol-function 'ghostel--anchor-window) #'ignore))
+               (ghostel-line-mode)
+               ,@body)))
+       (kill-buffer buf))))
+
+(ert-deftest ghostel-test-line-mode-wraps-input-at-terminal-width ()
+  "Input wider than the terminal breaks into rows of `ghostel--term-cols'."
+  (ghostel-test--with-line-wrap 10 (propertize "$ " 'ghostel-prompt t)
+    (insert (make-string 8 ?x))
+    (should-not (ghostel-test--line-wrap-positions))
+    (insert (make-string 12 ?x))
+    (should (equal (ghostel-test--line-wrap-positions) '(11 21)))
+    (should (equal (ghostel--line-mode-input-text) (make-string 20 ?x)))
+    (ghostel-semi-char-mode)
+    (should-not (ghostel-test--line-wrap-positions))))
+
+(ert-deftest ghostel-test-line-mode-wraps-each-input-line ()
+  "Each line of a multi-line input wraps on its own."
+  (ghostel-test--with-line-wrap 10 (propertize "$ " 'ghostel-prompt t)
+    (insert (make-string 12 ?x) "\n" (make-string 12 ?y))
+    (should (equal (ghostel-test--line-wrap-positions) '(11 26)))))
+
+(ert-deftest ghostel-test-line-mode-wrap-keeps-characters-whole ()
+  "A break never splits a wide character or a combining sequence."
+  (ghostel-test--with-line-wrap 10 (propertize "$ " 'ghostel-prompt t)
+    (insert "x" (make-string 6 ?漢))
+    (should (equal (ghostel-test--line-wrap-positions) '(7)))
+    (delete-region ghostel--line-input-start ghostel--line-input-end)
+    (insert (make-string 7 ?x) "éyy")
+    (should (equal (ghostel-test--line-wrap-positions) '(12)))))
+
+(ert-deftest ghostel-test-line-mode-wrap-character-wider-than-row ()
+  "A character wider than the terminal takes a row of its own."
+  (ghostel-test--with-line-wrap 4 (propertize "$ " 'ghostel-prompt t)
+    (insert "\tab")
+    (should (equal (ghostel-test--line-wrap-positions) '(3 4)))))
+
+(ert-deftest ghostel-test-line-mode-wrap-stops-at-input-end ()
+  "Text after the input on its row gets no break of its own."
+  (ghostel-test--with-line-wrap 10
+      (concat (propertize "$ " 'ghostel-prompt t) "     R")
+    (insert (make-string 8 ?x))
+    (should (equal (ghostel-test--line-wrap-positions) '(11)))
+    (insert (make-string 12 ?x))
+    (should (equal (ghostel-test--line-wrap-positions) '(11 21)))))
+
+(ert-deftest ghostel-test-line-mode-wrap-ignores-narrowing ()
+  "An edit made while narrowed to the input breaks at the same columns."
+  (ghostel-test--with-line-wrap 10 (propertize "$$$$ " 'ghostel-prompt t)
+    (save-restriction
+      (narrow-to-region ghostel--line-input-start ghostel--line-input-end)
+      (insert (make-string 10 ?x)))
+    (should (equal (ghostel-test--line-wrap-positions) '(11)))))
+
+(ert-deftest ghostel-test-line-mode-redraw-rewraps-input ()
+  "A redraw re-inserts the input with its row breaks."
+  :tags '(native)
+  (ghostel-test--with-terminal-buffer (buf term 5 20 1000)
+    (setq ghostel-detect-password-prompts nil)
+    (set-window-buffer (selected-window) buf)
+    (setq ghostel--process 'fake-proc)
+    (ghostel--write-vt term "\e]133;A\e\\$ \e]133;B\e\\")
+    (ghostel-test--redraw term t)
+    (cl-letf (((symbol-function 'process-live-p) (lambda (_p) t))
+              ((symbol-function 'ghostel--write-pty) #'ignore)
+              ((symbol-function 'ghostel--invalidate) #'ignore))
+      (ghostel-line-mode)
+      (insert (make-string 30 ?x))
+      (should (= (length (ghostel-test--line-wrap-positions)) 1))
+      (ghostel--write-vt term "out\r\n\e]133;A\e\\$ \e]133;B\e\\")
+      (ghostel--redraw-now buf)
+      (should (equal (ghostel--line-mode-input-text) (make-string 30 ?x)))
+      (should (equal (ghostel-test--line-wrap-positions)
+                     (list (+ ghostel--line-input-start 18)))))))
+
 (ert-deftest ghostel-test-mouse-1-drag-no-tracking-line-mode-no-copy-mode ()
   "Drag-end in line mode does not enter copy mode.
 Line mode keeps its own buffer state and must not be flipped into
@@ -257,6 +355,27 @@ result must be 2 to prove the prop branch is consulted first."
             (should (= 10 (ghostel-input-start-point)))))
       (kill-buffer buf))))
 
+(ert-deftest ghostel-test-input-start-point-regex-stops-at-cursor ()
+  "The regex fallback never puts the input start past the cursor.
+On an empty prompt followed by padding and a right border, right
+prompt or hint, the regexp's trailing blanks reach the padding's end."
+  (pcase-dolist (`(,row ,cursor-col ,start-col)
+                 `((,(concat "| > " (make-string 20 ?\s) "|") 4 4)
+                   (,(concat "% " (make-string 20 ?\s) "RIGHT") 2 2)
+                   (,(concat "> " (make-string 20 ?\s) "[model]") 2 2)
+                   (,(concat "| > hello" (make-string 15 ?\s) "|") 9 4)
+                   ("> " 2 2)
+                   ("> " 2 2)))
+    (with-temp-buffer
+      (ghostel-mode)
+      (ghostel-test--insert-rendered row)
+      (setq ghostel--term 'fake)
+      (setq ghostel--term-rows 1)
+      (setq ghostel--cursor-char-pos (+ (point-min) cursor-col))
+      (setq ghostel--cursor-pos (cons cursor-col 0))
+      (should (equal (list row (- (ghostel-input-start-point) (point-min)))
+                     (list row start-col))))))
+
 (ert-deftest ghostel-test-cursor-point-tracks-cursor-char-pos ()
   "`ghostel-cursor-point' returns the cursor position, not `(point)'.
 Also verifies the documented nil-return when no cursor is available."
@@ -386,6 +505,187 @@ The function sees the input text; a nil result falls through to the PTY."
             (should (equal sent "1+1"))
             (should (equal (ghostel--line-mode-input-text) ""))))
       (kill-buffer buf))))
+
+(ert-deftest ghostel-test-suggestion-p ()
+  "`ghostel--suggestion-p' accepts one greyed-out run unlike the prompt."
+  (let ((prompt (propertize "❯ " 'face (list :foreground "#999999")))
+        (grey (list :foreground "#6b6e75")))
+    (pcase-dolist (`(,trail ,expected)
+                   `((,(propertize "Try it" 'face grey) t)
+                     ;; An app cursor drawn inverse on the first character.
+                     (,(concat (propertize "T" 'face '(:inverse-video t))
+                               (propertize "ry it" 'face grey))
+                      t)
+                     ;; Equal faces from separate cells.
+                     (,(concat (propertize "Try" 'face (copy-sequence grey))
+                               (propertize " it" 'face (copy-sequence grey)))
+                      t)
+                     ;; Words dimmed one by one leave the spaces unstyled.
+                     (,(concat (propertize "Try" 'face grey) " "
+                               (propertize "it" 'face grey))
+                      t)
+                     ;; Padding between grey text and a grey right prompt.
+                     (,(concat (propertize "Try" 'face grey) "  "
+                               (propertize "RIGHT" 'face grey))
+                      nil)
+                     ;; The prompt's own grey.
+                     (,(propertize "Try it" 'face '(:foreground "#999999")) nil)
+                     ;; A saturated syntax-highlight color.
+                     (,(propertize "Try it" 'face '(:foreground "#00aaaa")) nil)
+                     ;; A grey right prompt after uncolored padding.
+                     (,(concat "          " (propertize "RIGHT" 'face grey)) nil)
+                     ;; Two different greys.
+                     (,(concat (propertize "Try" 'face grey)
+                               (propertize " it" 'face '(:foreground "#555555")))
+                      nil)))
+      (with-temp-buffer
+        (insert prompt trail)
+        (should (equal (list trail (and (ghostel--suggestion-p 3 (point-max) 2)
+                                        t))
+                       (list trail expected)))))))
+
+(ert-deftest ghostel-test-line-mode-hides-suggestion-while-typing ()
+  "Line mode hides an app's autosuggestion while the input is non-empty."
+  (let ((buf (generate-new-buffer " *ghostel-test-line-suggestion*")))
+    (unwind-protect
+        (with-current-buffer buf
+          (ghostel-mode)
+          (ghostel-test--insert-rendered
+           (propertize "❯ " 'face '(:foreground "#999999"))
+           (propertize "T" 'face '(:inverse-video t))
+           (propertize "ry it" 'face '(:foreground "#6b6e75"))
+           "\n")
+          (setq ghostel--term 'fake)
+          (setq ghostel--term-rows 1)
+          (setq ghostel--process 'fake-proc)
+          (cl-letf (((symbol-function 'ghostel--alt-screen-p)
+                     (lambda (&rest _) nil))
+                    (ghostel--cursor-char-pos 3)
+                    ((symbol-function 'process-live-p) (lambda (_p) t))
+                    ((symbol-function 'ghostel--write-pty) #'ignore)
+                    ((symbol-function 'ghostel--send-encoded) #'ignore)
+                    ((symbol-function 'ghostel--redraw) #'ignore)
+                    ((symbol-function 'ghostel--invalidate) #'ignore))
+            (ghostel-line-mode)
+            (should (= 3 ghostel--line-input-start))
+            (should-not (invisible-p 3))
+            (insert "x")
+            (should (equal (ghostel--line-mode-input-text) "x"))
+            (should-not (invisible-p 3))
+            (should (invisible-p 4))
+            (should (invisible-p 9))
+            (insert "y")
+            (should-not (invisible-p 4))
+            (should (invisible-p 5))
+            (delete-region 3 5)
+            (should-not (invisible-p 3))
+            (insert "z")
+            (should (invisible-p 4))
+            ;; An edit narrowed short of the input end keeps the hook.
+            (save-restriction
+              (narrow-to-region (point-min) 3)
+              (goto-char 3)
+              (insert "w"))
+            (should (memq #'ghostel--line-mode-hide-suggestion
+                          after-change-functions))
+            (should (invisible-p 5))
+            (ghostel-semi-char-mode)
+            (should-not (seq-some (lambda (ov) (overlay-get ov 'ghostel-suggestion))
+                                  (overlays-in (point-min) (point-max))))))
+      (kill-buffer buf))))
+
+(ert-deftest ghostel-test-line-mode-protects-text-after-input ()
+  "Text after the line-mode input is read-only; line ends stop at the input."
+  (let ((buf (generate-new-buffer " *ghostel-test-line-tail*"))
+        (tail "Try it\n────\nstatus"))
+    (unwind-protect
+        (with-current-buffer buf
+          (ghostel-mode)
+          (ghostel-test--insert-rendered
+           (propertize "❯ " 'face '(:foreground "#999999"))
+           (propertize "T" 'face '(:inverse-video t))
+           (propertize "ry it" 'face '(:foreground "#6b6e75"))
+           "\n────\nstatus")
+          (setq ghostel--term 'fake)
+          (setq ghostel--term-rows 3)
+          (setq ghostel--process 'fake-proc)
+          (cl-letf (((symbol-function 'ghostel--alt-screen-p)
+                     (lambda (&rest _) nil))
+                    (ghostel--cursor-char-pos 3)
+                    ((symbol-function 'process-live-p) (lambda (_p) t))
+                    ((symbol-function 'ghostel--write-pty) #'ignore)
+                    ((symbol-function 'ghostel--send-encoded) #'ignore)
+                    ((symbol-function 'ghostel--redraw) #'ignore)
+                    ((symbol-function 'ghostel--invalidate) #'ignore))
+            (ghostel-line-mode)
+            (insert "abc")
+            (let ((kill-ring nil)
+                  (tail-text (lambda ()
+                               (buffer-substring-no-properties
+                                ghostel--line-input-end (point-max)))))
+              (should (equal (funcall tail-text) tail))
+              (should-error (delete-char 1) :type 'text-read-only)
+              (ghostel-line-mode-kill-line)
+              (should-not kill-ring)
+              (should (equal (funcall tail-text) tail))
+              (goto-char 4)
+              (ghostel-line-mode-end-of-input-or-line)
+              (should (= (point) 6))
+              (goto-char 3)
+              (ghostel-line-mode-kill-line)
+              (should (equal (car kill-ring) "abc"))
+              (should (equal (ghostel--line-mode-input-text) ""))
+              (should (equal (funcall tail-text) tail))
+              (should-not (invisible-p 3)))
+            (ghostel-semi-char-mode)
+            (should-not (text-property-any (point-min) (point-max)
+                                           'read-only t))))
+      (kill-buffer buf))))
+
+(ert-deftest ghostel-test-line-mode-hides-rendered-suggestion ()
+  "A suggestion drawn faint behind an inverse cursor stays hidden across redraws."
+  :tags '(native)
+  (ghostel-test--with-terminal-buffer (buf term 5 80 1000)
+    (setq ghostel-detect-password-prompts nil)
+    (set-window-buffer (selected-window) buf)
+    (setq ghostel--process 'fake-proc)
+    ;; Claude Code's empty prompt: a grey `❯', its inverse cursor on the
+    ;; suggestion's first character, the rest faint word by word.
+    (ghostel--write-vt
+     term "\e[38;2;153;153;153m❯ \e[39m\e[7mT\e[27m\e[2mry\e[22m \e[2mit\e[22m\r\e[2C")
+    (ghostel-test--redraw term t)
+    (cl-letf (((symbol-function 'process-live-p) (lambda (_p) t))
+              ((symbol-function 'ghostel--write-pty) #'ignore)
+              ((symbol-function 'ghostel--invalidate) #'ignore))
+      (ghostel-line-mode)
+      (let ((start (marker-position ghostel--line-input-start)))
+        (should (equal (buffer-substring-no-properties start (+ start 6))
+                       "Try it"))
+        (should-not (invisible-p start))
+        (insert "hi")
+        (should (invisible-p (+ start 2)))
+        (should (invisible-p (+ start 7)))
+        (ghostel--redraw-now buf)
+        (should (equal (ghostel--line-mode-input-text) "hi"))
+        (should (invisible-p (+ start 2)))
+        (should (invisible-p (+ start 7)))
+        (should (get-text-property (+ start 2) 'read-only)))
+      (ghostel-semi-char-mode))))
+
+(ert-deftest ghostel-test-line-mode-wrap-ignores-hidden-suggestion ()
+  "A redraw breaks the input like a keystroke when a suggestion is hidden."
+  (ghostel-test--with-line-wrap 10
+      (concat (propertize "❯ " 'ghostel-prompt t 'face '(:foreground "#999999"))
+              (propertize "Try it" 'face '(:foreground "#6b6e75")))
+    (insert (make-string 8 ?x))
+    (should (invisible-p ghostel--line-input-end))
+    (should-not (ghostel-test--line-wrap-positions))
+    ;; As `ghostel--redraw-now' runs them: without change hooks.
+    (let ((snapshot (ghostel--line-mode-snapshot))
+          (inhibit-modification-hooks t))
+      (ghostel--line-mode-restore snapshot))
+    (should (equal (ghostel--line-mode-input-text) (make-string 8 ?x)))
+    (should-not (ghostel-test--line-wrap-positions))))
 
 (ert-deftest ghostel-test-copy-to-line-restarts-redraw-timer ()
   "Copy → line transition re-arms the redraw timer.
@@ -1040,6 +1340,13 @@ on every empty prompt the user pressed `RET' to.)"
     (insert "$ ls")
     ;; `$ ' is 2 chars, `ls' starts at position 3.
     (should (= 3 (ghostel--regex-prompt-end 1)))))
+
+(ert-deftest ghostel-test-regex-prompt-end-skips-soft-wrapped-row ()
+  "A row continuing a soft-wrapped line never starts with a prompt."
+  (with-temp-buffer
+    (insert "$ echo aaaa" (propertize "\n" 'ghostel-wrap t) "foo $HOME")
+    (should (= 3 (ghostel--regex-prompt-end 1)))
+    (should (null (ghostel--regex-prompt-end (point))))))
 
 (ert-deftest ghostel-test-regex-prompt-end-nil-regex-returns-nil ()
   "When `ghostel-prompt-regexp' is nil the helper returns nil."

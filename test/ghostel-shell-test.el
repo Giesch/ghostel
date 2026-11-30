@@ -46,8 +46,8 @@ newest-first list aligns with the buffer-order regions."
       (push cwd ghostel--imenu-cwds))))
 
 (defun ghostel-test--rendered-terminal-text ()
-  "Redraw the current ghostel terminal and return its text."
-  (ghostel-test--redraw ghostel--term t)
+  "Incrementally redraw the current ghostel terminal and return its text."
+  (ghostel-test--redraw ghostel--term)
   (ghostel-test--terminal-text))
 
 (ert-deftest ghostel-test-shell-integration ()
@@ -464,11 +464,11 @@ the path, `%0D' decodes to a carriage return, and when only the raw
       (delete-directory base t))))
 
 (ert-deftest ghostel-test-local-host-p-preserves-match-data ()
-  "`ghostel--local-host-p' keeps the caller's match data intact.
+  "`ghostel-local-host-p' keeps the caller's match data intact.
 The glued-drive parse reads `match-string' after probing the host; a
 dotted host reaches the `split-string' clause, which matches internally."
   (string-match "\\`\\(foo\\)\\(bar\\)\\'" "foobar")
-  (ghostel--local-host-p "somehost.local")
+  (ghostel-local-host-p "somehost.local")
   (should (equal "bar" (match-string 2 "foobar"))))
 
 (ert-deftest ghostel-test-update-directory-windows-drive-glued-host ()
@@ -613,10 +613,10 @@ the buffer is misclassified as remote, switching on TRAMP."
         ;; applies in `ghostel--update-directory'.  Asserting the predicate
         ;; (not strict equality with `system-name') is deliberate: on hosts
         ;; where (system-name) is an FQDN but \H is the short form (or vice
-        ;; versa) the two strings differ, yet `ghostel--local-host-p' accepts
+        ;; versa) the two strings differ, yet `ghostel-local-host-p' accepts
         ;; either via its split- on-`.' fallback - which is exactly the
         ;; production behavior we care about.
-        (should (ghostel--local-host-p emitted))))))
+        (should (ghostel-local-host-p emitted))))))
 
 (ert-deftest ghostel-test-bash-osc7-wins-race-vs-prompt-command ()
   "Bash `__ghostel_osc7' must fire last so it wins the OSC 7 race.
@@ -1448,7 +1448,7 @@ so the regex arm is even reachable."
 
 (ert-deftest ghostel-test-password-detect-source-symbols ()
   "`ghostel--password-prompt-detected-p' reports which arm fired.
-Returning a symbol (`zig' or `regex') instead of a bare t lets
+Returning a symbol (`zig', `tty' or `regex') instead of a bare t lets
 diagnostic tooling (e.g. `ghostel-debug-start') record exactly which
 detection arm misfired when investigating a spurious prompt."
   :tags '(native)
@@ -1462,14 +1462,248 @@ detection arm misfired when investigating a spurious prompt."
           (let ((inhibit-read-only t))
             (ghostel--redraw ghostel--term t))
           (cl-letf (((symbol-function 'ghostel--pty-password-input-p)
-                     (lambda (_term) t)))
+                     (lambda (_term) t))
+                    ((symbol-function 'process-live-p) (lambda (_proc) t)))
             (should (eq (ghostel--password-prompt-detected-p) 'zig)))
           (cl-letf (((symbol-function 'ghostel--pty-password-input-p)
                      (lambda (_term) nil))
                     ((symbol-function 'ghostel--remote-shell-p)
                      (lambda () t)))
-            (should (eq (ghostel--password-prompt-detected-p) 'regex))))
+            (should (eq (ghostel--password-prompt-detected-p) 'regex)))
+          (setq ghostel--password-pid 42
+                ghostel--password-tty "/dev/ttys999"
+                ghostel--pty-out-function #'ignore)
+          (cl-letf (((symbol-function 'ghostel--tty-password-input-p)
+                     (lambda (_path) t))
+                    ((symbol-function 'ghostel--process-tty)
+                     (lambda (_pid) "/dev/ttys999")))
+            (should (eq (ghostel--password-prompt-detected-p) 'tty))))
       (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest ghostel-test-tty-password-input-p-reads-path ()
+  "The tty probe reads another process's PTY, which a bridged terminal uses."
+  :tags '(native)
+  (skip-unless (file-executable-p "/bin/sh"))
+  (should-not (ghostel--tty-password-input-p "/nonexistent/ghostel-tty"))
+  (pcase-dolist (`(,mode . ,password) '(("-echo" . t) ("echo" . nil)))
+    (let* ((output "")
+           (proc (make-process
+                  :name "ghostel-test-tty" :buffer nil :connection-type 'pty
+                  :command (list "/bin/sh" "-c"
+                                 (format "stty %s; printf READY; sleep 5" mode))
+                  :filter (lambda (_proc string)
+                            (setq output (concat output string)))))
+           (buf nil))
+      (unwind-protect
+          (let ((tty (process-tty-name proc)))
+            (unless tty
+              (ert-skip "Emacs PTY process has no tty name in this environment"))
+            (ghostel-test--wait-for
+             proc (lambda () (string-search "READY" output)))
+            (should (eq password (ghostel--tty-password-input-p tty)))
+            (setq buf (ghostel-make-terminal " *ghostel-test-pwd-tty*"
+                                             :size '(40 . 5) :send #'ignore))
+            (with-current-buffer buf
+              (setq-local ghostel-detect-password-prompts nil)
+              (ghostel-set-password-pid (process-id proc))
+              (should (equal tty ghostel--password-tty))
+              (should (eq (and password 'tty)
+                          (ghostel--password-prompt-detected-p)))
+              ;; An ended terminal stops reading the tty.
+              (ghostel-end-terminal)
+              (should-not (ghostel--password-prompt-detected-p))))
+        (delete-process proc)
+        (when (buffer-live-p buf) (kill-buffer buf))))))
+
+(ert-deftest ghostel-test-password-pid-tty-reused ()
+  "The tty of an exited process is not read once another process gets it."
+  :tags '(native)
+  (skip-unless (file-executable-p "/bin/sh"))
+  (let* ((output "")
+         (filter (lambda (_proc string) (setq output (concat output string))))
+         (old (make-process :name "ghostel-test-old" :buffer nil
+                            :connection-type 'pty :filter filter
+                            :command '("/bin/sh" "-c" "printf READY; read x")))
+         (tty (process-tty-name old))
+         new buf)
+    (unwind-protect
+        (progn
+          (unless tty
+            (ert-skip "Emacs PTY process has no tty name in this environment"))
+          (ghostel-test--wait-for old (lambda () (string-search "READY" output)))
+          (setq buf (ghostel-make-terminal " *ghostel-test-pwd-reused*"
+                                           :size '(40 . 5) :send #'ignore))
+          (with-current-buffer buf
+            (setq-local ghostel-detect-password-prompts nil)
+            (ghostel-set-password-pid (process-id old))
+            (should (equal tty ghostel--password-tty)))
+          (process-send-string old "\n")
+          (ghostel-test--wait-until
+           (lambda () (memq (process-status old) '(exit signal))) old 5)
+          (setq output ""
+                new (make-process
+                     :name "ghostel-test-new" :buffer nil :connection-type 'pty
+                     :filter filter
+                     :command '("/bin/sh" "-c" "stty -echo; printf READY; sleep 5")))
+          (unless (equal tty (process-tty-name new))
+            (ert-skip "The new process got another tty"))
+          (ghostel-test--wait-for new (lambda () (string-search "READY" output)))
+          (should (ghostel--tty-password-input-p tty))
+          (with-current-buffer buf
+            (should-not (ghostel--password-prompt-detected-p))))
+      (delete-process old)
+      (when new (delete-process new))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest ghostel-test-password-detect-tty-order ()
+  "The tty is tried before the own PTY while the terminal is live, not the regex.
+The pid is checked only once the tty looks like a prompt."
+  :tags '(native)
+  (let ((buf (generate-new-buffer " *ghostel-test-pwd-tty-order*"))
+        (tty-hit t)
+        (holder "/dev/ttys999")
+        (live t)
+        probed)
+    (unwind-protect
+        (with-current-buffer buf
+          (ghostel-mode)
+          (setq ghostel--term (ghostel--new 5 80 1000)
+                ghostel--term-rows 5
+                ghostel--password-pid 42
+                ghostel--password-tty "/dev/ttys999"
+                ghostel--pty-out-function #'ignore)
+          (cl-letf (((symbol-function 'ghostel--tty-password-input-p)
+                     (lambda (path) (push path probed) tty-hit))
+                    ((symbol-function 'ghostel--process-tty)
+                     (lambda (pid) (push pid probed) holder))
+                    ((symbol-function 'ghostel--pty-password-input-p)
+                     (lambda (_term) (push 'own probed) t))
+                    ((symbol-function 'process-live-p) (lambda (_proc) live))
+                    ((symbol-function 'ghostel--remote-shell-p) #'ignore))
+            (should (eq (ghostel--password-prompt-detected-p) 'tty))
+            (should (equal '(42 "/dev/ttys999") probed))
+            ;; A miss on the tty falls back to the own PTY.
+            (setq probed nil tty-hit nil)
+            (should (eq (ghostel--password-prompt-detected-p) 'zig))
+            (should (equal '(own "/dev/ttys999") probed))
+            ;; So does a tty the pid no longer holds.
+            (setq probed nil tty-hit t holder nil)
+            (should (eq (ghostel--password-prompt-detected-p) 'zig))
+            (should (equal '(own 42 "/dev/ttys999") probed))
+            ;; A remote shell is left to the regex; the row is empty.
+            (setq probed nil holder "/dev/ttys999")
+            (cl-letf (((symbol-function 'ghostel--remote-shell-p)
+                       (lambda () t)))
+              (should-not (ghostel--password-prompt-detected-p)))
+            (should-not probed)
+            ;; Without its other side or a live process no tty is read.
+            (setq ghostel--pty-out-function nil
+                  live nil)
+            (should-not (ghostel--password-prompt-detected-p))
+            (should-not probed)))
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest ghostel-test-password-detect-tty-with-process ()
+  "A live process, as behind `zmx attach', keeps the tty read."
+  :tags '(native)
+  (skip-unless (ghostel-test--posix-p))
+  (let ((buf (generate-new-buffer " *ghostel-test-pwd-tty-proc*"))
+        (proc (make-process :name "ghostel-test-relay" :buffer nil
+                            :command '("sleep" "5"))))
+    (unwind-protect
+        (with-current-buffer buf
+          (ghostel-mode)
+          (setq ghostel--term (ghostel--new 5 80 1000)
+                ghostel--term-rows 5
+                ghostel--password-pid 42
+                ghostel--password-tty "/dev/ttys999"
+                ghostel--process proc)
+          (cl-letf (((symbol-function 'ghostel--tty-password-input-p)
+                     (lambda (_path) t))
+                    ((symbol-function 'ghostel--process-tty)
+                     (lambda (_pid) "/dev/ttys999"))
+                    ((symbol-function 'ghostel--pty-password-input-p)
+                     (lambda (_term) nil))
+                    ((symbol-function 'ghostel--remote-shell-p) #'ignore))
+            (should (eq (ghostel--password-prompt-detected-p) 'tty))
+            (delete-process proc)
+            (should-not (ghostel--password-prompt-detected-p))))
+      (delete-process proc)
+      (when (buffer-live-p buf) (kill-buffer buf)))))
+
+(ert-deftest ghostel-test-set-password-pid ()
+  "`ghostel-set-password-pid' finds the pid's tty here and asks for a redraw."
+  :tags '(native)
+  (skip-unless (ghostel-test--posix-p))
+  (let ((buf (generate-new-buffer " *ghostel-test-set-pwd-pid*"))
+        (ghostel-detect-password-prompts t)
+        (ttys '((1 . "ttys000") (2 . "/dev/pts/3")))
+        dirs)
+    (unwind-protect
+        (with-current-buffer buf
+          (ghostel-mode)
+          (cl-letf (((symbol-function 'process-attributes)
+                     (lambda (pid)
+                       (push default-directory dirs)
+                       (when-let* ((tty (alist-get pid ttys)))
+                         `((ttname . ,tty)))))
+                    ((symbol-function 'ghostel--tty-password-input-p)
+                     (lambda (_path) t)))
+            ;; A remote `default-directory' would look the pid up there.
+            (let ((default-directory "/ssh:host:/"))
+              (should (equal "/dev/pts/3" (ghostel-set-password-pid 2))))
+            (should (equal "/dev/pts/3" ghostel--password-tty))
+            ;; A process without a terminal yet.
+            (should-not (ghostel-set-password-pid 3))
+            (should (equal (list temporary-file-directory temporary-file-directory)
+                           dirs))
+            (setq ghostel--term (ghostel--new 5 80 1000)
+                  ghostel--term-rows 5
+                  ghostel--pty-out-function #'ignore)
+            ;; A hidden buffer is checked once a window shows it.
+            (ghostel-set-password-pid 1)
+            (should (equal "/dev/ttys000" ghostel--password-tty))
+            (should ghostel--pending-redraw)
+            (should-not ghostel--password-mode-p)
+            (set-window-buffer (selected-window) buf)
+            (ghostel--redraw-now buf)
+            (should ghostel--password-mode-p)
+            (ghostel--cancel-password-confirm-timer)
+            (should-not (ghostel-set-password-pid nil))
+            (should-not (or ghostel--password-pid ghostel--password-tty))
+            (should ghostel--redraw-timer)
+            (ghostel--redraw-now buf)
+            (should-not ghostel--password-mode-p)))
+      (when (buffer-live-p buf)
+        (with-current-buffer buf (ghostel--cancel-password-confirm-timer))
+        (kill-buffer buf)))))
+
+(ert-deftest ghostel-test-password-detect-ignores-exited-process ()
+  "A kept terminal reads no tty once its process exits.
+The tty's name stays with the terminal, and the next PTY gets it."
+  :tags '(native)
+  (skip-unless (file-executable-p "/bin/sh"))
+  (let (reused)
+    (ghostel-test--with-pty-matrix backend
+      (ghostel-test--with-exec-buffer (buf proc "/bin/sh" '("-c" "exit 0"))
+        (ghostel-test--wait-until (lambda () (not (process-live-p proc))) nil 5)
+        (let* ((output "")
+               (new (make-process
+                     :name "ghostel-test-new" :buffer nil :connection-type 'pty
+                     :command '("/bin/sh" "-c" "stty -echo; printf READY; sleep 5")
+                     :filter (lambda (_proc string)
+                               (setq output (concat output string))))))
+          (unwind-protect
+              (progn
+                (ghostel-test--wait-for
+                 new (lambda () (string-search "READY" output)))
+                ;; The probe alone reads the new process's tty.
+                (when (ghostel--pty-password-input-p ghostel--term)
+                  (push backend reused)
+                  (should-not (ghostel--password-prompt-detected-p))))
+            (delete-process new)))))
+    (unless (memq 'native-pty reused)
+      (ert-skip "The native PTY's closed tty was not reused"))))
 
 (ert-deftest ghostel-test-prompt-password-sends-via-subprocess ()
   "Send the source's return value to the subprocess with a CR.
@@ -2078,6 +2312,269 @@ prefix only, `ghostel-input' on the user-typed command."
     (ghostel--navigate-previous-prompt 1)
     (should (looking-at "echo bb cc"))))
 
+(ert-deftest ghostel-test-prompt-navigation-discontinuous-prefix ()
+  "Logical prompts cross continuation rows, not arbitrary newlines."
+  (with-temp-buffer
+    (insert (propertize "info" 'ghostel-prompt t) "\n"
+            (propertize "\n" 'ghostel-prompt-continuation t)
+            (propertize "> " 'ghostel-prompt t)
+            (propertize "echo a" 'ghostel-input t)
+            (propertize "\n" 'ghostel-prompt-continuation t)
+            (propertize "$ " 'ghostel-prompt t) "\n"
+            (propertize "$ " 'ghostel-prompt t) "\n")
+    (should (equal (ghostel--imenu--collect-prompt-regions)
+                   '((1 . 9) (16 . 18) (19 . 21))))
+    (should (equal (mapcar #'car (ghostel--imenu-create-index)) '("echo a")))
+    (goto-char (point-min))
+    (ghostel--prompt-input-start)
+    (should (looking-at "echo a"))
+    (ghostel--navigate-next-prompt 2)
+    (should (= (point) 21))
+    (ghostel--navigate-previous-prompt 2)
+    (should (looking-at "echo a"))
+    ;; A point in the last prefix row still belongs to the first prompt.
+    (goto-char 7)
+    (ghostel--navigate-next-prompt 1)
+    (should (= (point) 18))))
+
+(ert-deftest ghostel-test-prompt-navigation-multiline-prompt ()
+  "Navigation and imenu treat a two-line prompt as one prompt."
+  :tags '(native)
+  (ghostel-test--with-terminal-buffer (buf term 12 30 100)
+    (let ((prompt "\e]133;A\a~/src main\r\n> \e]133;B\a"))
+      (ghostel--write-vt
+       term (concat prompt "echo a\r\n\e]133;C\aa\r\n\e]133;D;0\a"
+                    prompt "\r\n"
+                    prompt "echo b\r\n\e]133;C\ab\r\n\e]133;D;0\a"
+                    prompt)))
+    (ghostel-test--redraw term t)
+    (goto-char (point-max))
+    (ghostel--navigate-previous-prompt 1)
+    (should (looking-back "^> " (line-beginning-position)))
+    (ghostel--navigate-previous-prompt 1)
+    (should (looking-at "echo b$"))
+    (ghostel--navigate-previous-prompt 1)
+    (should (looking-back "^> " (line-beginning-position)))
+    (should (eolp))
+    (ghostel--navigate-previous-prompt 1)
+    (should (looking-at "echo a$"))
+    (ghostel--navigate-next-prompt 2)
+    (should (looking-at "echo b$"))
+    (let ((index (ghostel--imenu-create-index)))
+      (should (equal (mapcar #'car index) '("echo a" "echo b")))
+      (should (= (cdar index) (point-min))))))
+
+(ert-deftest ghostel-test-prompt-navigation-wrapped-prompt ()
+  "A soft-wrapped prompt is one prompt."
+  :tags '(native)
+  (ghostel-test--with-terminal-buffer (buf term 12 30 100)
+    (let ((prompt "\e]133;A\a/a/very/long/directory/name/that/wraps > \e]133;B\a"))
+      (ghostel--write-vt
+       term (concat prompt "echo a\r\n\e]133;C\aa\r\n\e]133;D;0\a" prompt)))
+    (ghostel-test--redraw term t)
+    (should (= (length (ghostel--imenu--collect-prompt-regions)) 2))
+    (goto-char (point-max))
+    (ghostel--navigate-previous-prompt 2)
+    (should (looking-at "echo a$"))))
+
+(ert-deftest ghostel-test-prompt-navigation-input-only-continuation ()
+  "Input-only rows after a newline or exact-width prompt remain navigable."
+  :tags '(native)
+  (dolist (prefix (list "info\r\n" "info\r\n\r\n" (make-string 30 ?x)))
+    (ghostel-test--with-terminal-buffer (buf term 20 30 100)
+      (let ((prompt (concat "\e]133;A\a" prefix "\e]133;B\a")))
+        (ghostel--write-vt
+         term (concat prompt "echo a\r\n\e]133;C\aa\r\n\e]133;D;0\a"
+                      prompt "\r\n"
+                      prompt "echo b\r\n\e]133;C\ab\r\n\e]133;D;0\a"
+                      prompt)))
+      (ghostel-test--redraw term)
+      (should (= (length (ghostel--imenu--collect-prompt-regions)) 4))
+      (goto-char (point-max))
+      (ghostel--navigate-previous-prompt 1)
+      (should (eolp))
+      (ghostel--navigate-previous-prompt 1)
+      (should (looking-at "echo b$"))
+      (ghostel--navigate-previous-prompt 1)
+      (should (eolp))
+      (ghostel--navigate-previous-prompt 1)
+      (should (looking-at "echo a$"))
+      (ghostel--navigate-next-prompt 2)
+      (should (looking-at "echo b$"))
+      (let ((index (ghostel--imenu-create-index))
+            (ghostel--input-mode 'copy))
+        (should (equal (mapcar #'car index) '("echo a" "echo b")))
+        (dolist (entry index)
+          (ghostel--imenu-goto (car entry) (cdr entry))
+          (should (looking-at (regexp-quote (car entry)))))))))
+
+(ert-deftest ghostel-test-prompt-region-survives-reflow ()
+  "A prompt line that wraps after a resize stays in its prompt's region."
+  :tags '(native)
+  (ghostel-test--with-terminal-buffer (buf term 12 30 100)
+    (let ((prompt "\e]133;A\a~/a/long/directory/name\r\n> \e]133;B\a"))
+      (ghostel--write-vt
+       term (concat prompt "echo a\r\n\e]133;C\aa\r\n\e]133;D;0\a"
+                    prompt "cat\r\n\e]133;C\a")))
+    (ghostel--set-size term 12 15)
+    (ghostel-test--redraw term t)
+    (should (= (length (ghostel--imenu--collect-prompt-regions)) 2))))
+
+(ert-deftest ghostel-test-prompt-redraw-after-resize-leaves-no-stale-row ()
+  "A wrapped prompt the shell redraws after a resize appears once."
+  :tags '(native)
+  (ghostel-test--with-terminal-buffer (buf term 12 30 100)
+    (let ((prompt "\e]133;A\a~/a/long/directory/name\r\n> \e]133;B\a"))
+      (ghostel--write-vt term prompt)
+      (ghostel--set-size term 12 15)
+      (ghostel-test--redraw term t)
+      ;; The shell moves up by the rows its prompt had before the resize.
+      (ghostel--write-vt term (concat "\e[A\r\e[J" prompt)))
+    (ghostel-test--redraw term t)
+    (should (equal (string-trim-right
+                    (buffer-substring-no-properties (point-min) (point-max)))
+                   "~/a/long/direct\nory/name\n>"))
+    (should (= (length (ghostel--imenu--collect-prompt-regions)) 1))))
+
+(ert-deftest ghostel-test-prompt-region-follows-row-below ()
+  "Prompt bounds follow incrementally rendered changes to a later row."
+  :tags '(native)
+  (ghostel-test--with-terminal-buffer (buf term 12 30 100)
+    (ghostel--write-vt term "\e]133;A\a~/src main\r\n")
+    (ghostel-test--redraw term)
+    (ghostel--write-vt term "> \e]133;B\a")
+    (ghostel-test--redraw term)
+    (should (equal (ghostel--imenu--collect-prompt-regions) '((1 . 14))))
+    (goto-char (point-min))
+    (ghostel--prompt-input-start)
+    (should (looking-back "^> " (line-beginning-position)))
+    (should (eolp))
+    (ghostel--write-vt term "\r\e[2K\e]133;C\aout")
+    (ghostel-test--redraw term)
+    (should (equal (ghostel--imenu--collect-prompt-regions) '((1 . 11))))
+    (goto-char (point-min))
+    (ghostel--prompt-input-start)
+    (should (looking-back "^~/src main" (line-beginning-position)))
+    (should (eolp))))
+
+(ert-deftest ghostel-test-prompt-navigation-blank-continuation-row ()
+  "Navigation and imenu handle blank rows inside a multiline prompt."
+  :tags '(native)
+  (ghostel-test--with-terminal-buffer (buf term 12 30 100)
+    (ghostel--write-vt term "\e]133;A\ainfo\r\n\r\n> \e]133;B\aecho a")
+    (ghostel-test--redraw term)
+    (should (equal (ghostel--imenu--collect-prompt-regions) '((1 . 9))))
+    (should (equal (mapcar #'car (ghostel--imenu-create-index)) '("echo a")))
+    (goto-char (point-min))
+    (ghostel--prompt-input-start)
+    (should (looking-at "echo a"))))
+
+(ert-deftest ghostel-test-prompt-navigation-empty-prompts-stay-separate ()
+  "Consecutive empty single-line prompts are separate prompts."
+  :tags '(native)
+  (ghostel-test--with-terminal-buffer (buf term 12 30 100)
+    (let ((prompt "\e]133;A\a$ \e]133;B\a"))
+      (ghostel--write-vt term (concat prompt "\r\n" prompt "\r\n" prompt)))
+    (ghostel-test--redraw term t)
+    (should (= (length (ghostel--imenu--collect-prompt-regions)) 3))))
+
+(ert-deftest ghostel-test-zsh-prompt-navigation-multiline-theme ()
+  "Navigation lands on the input line of a theme's two-line zsh prompt.
+The theme sets PROMPT last in every precmd, as powerlevel10k does."
+  :tags '(native)
+  (skip-unless (executable-find "zsh"))
+  (let* ((root (or (ghostel--resource-root)
+                   (file-name-directory (locate-library "ghostel"))))
+         (shell-zsh (expand-file-name "etc/shell/ghostel.zsh" root)))
+    (skip-unless (file-exists-p shell-zsh))
+    (ghostel-test--with-pty-matrix backend
+      (ghostel-test--with-terminal-buffer (buf term 20 80 200)
+        (setq-local ghostel-detect-password-prompts nil)
+        (let ((proc (ghostel--spawn-pty "/bin/zsh" '("-fi") nil nil)))
+          (ghostel-test--wait-until
+           (lambda ()
+             (not (string-empty-p (ghostel-test--rendered-terminal-text))))
+           proc 10)
+          (ghostel--write-pty
+           ghostel--term
+           (concat
+            "source " (shell-quote-argument shell-zsh) "\n"
+            "fake_theme() {\n"
+            "  PROMPT=$'top-line\\nfinal-> '\n"
+            "  precmd_functions=(${precmd_functions:#fake_theme})\n"
+            "  precmd_functions+=(fake_theme)\n"
+            "}\n"
+            "precmd_functions+=(fake_theme)\n"
+            "true\n"
+            "echo one\n"
+            "echo two\n"))
+          (ghostel-test--wait-until
+           (lambda ()
+             (string-match-p "^two\ntop-line\nfinal-> *\n*\\'"
+                             (ghostel-test--rendered-terminal-text)))
+           proc 15)
+          (goto-char (point-max))
+          (ghostel--navigate-previous-prompt 1)
+          (should (looking-back "^final-> " (line-beginning-position)))
+          (ghostel--navigate-previous-prompt 1)
+          (should (looking-at "echo two"))
+          (ghostel--navigate-previous-prompt 1)
+          (should (looking-at "echo one")))))))
+
+(ert-deftest ghostel-test-zsh-prompt-survives-reset-prompt ()
+  "A zsh prompt redrawn by `zle reset-prompt' is still a prompt.
+The theme sets PROMPT last in every precmd, as powerlevel10k does, and
+a hook reports a PROMPT that carries marks."
+  :tags '(native)
+  (skip-unless (executable-find "zsh"))
+  (let* ((root (or (ghostel--resource-root)
+                   (file-name-directory (locate-library "ghostel"))))
+         (shell-zsh (expand-file-name "etc/shell/ghostel.zsh" root)))
+    (skip-unless (file-exists-p shell-zsh))
+    (ghostel-test--with-pty-matrix backend
+      (ghostel-test--with-terminal-buffer (buf term 20 80 200)
+        (setq-local ghostel-detect-password-prompts nil)
+        (let ((proc (ghostel--spawn-pty "/bin/zsh" '("-fi") nil nil)))
+          (ghostel-test--wait-until
+           (lambda ()
+             (not (string-empty-p (ghostel-test--rendered-terminal-text))))
+           proc 10)
+          (ghostel--write-pty
+           ghostel--term
+           (concat
+            "source " (shell-quote-argument shell-zsh) "\n"
+            "fake_theme() {\n"
+            "  PROMPT=$'top-line\\nfinal-> '\n"
+            "  precmd_functions=(${precmd_functions:#fake_theme})\n"
+            "  precmd_functions+=(fake_theme)\n"
+            "}\n"
+            "precmd_functions+=(fake_theme)\n"
+            "redraw() { zle reset-prompt }\n"
+            "zle -N redraw\n"
+            "bindkey '^X^R' redraw\n"
+            "leak_check() { [[ $PROMPT == *133* ]] && print LEAK''ED }\n"
+            "preexec_functions+=(leak_check)\n"
+            "precmd_functions+=(leak_check)\n"
+            "true\n"
+            "\n"
+            "echo one\C-x\C-r\n"
+            "echo two\C-x\C-r\n"
+            "\C-x\C-r"))
+          (ghostel-test--wait-until
+           (lambda ()
+             (string-match-p "^two\ntop-line\nfinal-> *\n*\\'"
+                             (ghostel-test--rendered-terminal-text)))
+           proc 15)
+          (should-not (string-match-p
+                       "LEAKED" (ghostel-test--rendered-terminal-text)))
+          (goto-char (point-max))
+          (ghostel--navigate-previous-prompt 1)
+          (should (looking-back "^final-> " (line-beginning-position)))
+          (ghostel--navigate-previous-prompt 1)
+          (should (looking-at "echo two"))
+          (ghostel--navigate-previous-prompt 1)
+          (should (looking-at "echo one")))))))
+
 (ert-deftest ghostel-test-imenu-empty-buffer ()
   "Empty buffer yields an empty imenu index."
   (with-temp-buffer
@@ -2337,21 +2834,21 @@ prompt line (no `ghostel-prompt' property exists after point)."
 
 (ert-deftest ghostel-test-local-host-p ()
   "Test local hostname detection."
-  (should (ghostel--local-host-p nil))
-  (should (ghostel--local-host-p ""))
-  (should (ghostel--local-host-p "localhost"))
-  (should (ghostel--local-host-p (system-name)))
-  (should (ghostel--local-host-p (car (split-string (system-name) "\\."))))
+  (should (ghostel-local-host-p nil))
+  (should (ghostel-local-host-p ""))
+  (should (ghostel-local-host-p "localhost"))
+  (should (ghostel-local-host-p (system-name)))
+  (should (ghostel-local-host-p (car (split-string (system-name) "\\."))))
   ;; mDNS drift: gethostname(2) may report NAME.local while
   ;; `system-name' holds NAME.
-  (should (ghostel--local-host-p
+  (should (ghostel-local-host-p
            (concat (car (split-string (system-name) "\\.")) ".local")))
-  (should (ghostel--local-host-p
+  (should (ghostel-local-host-p
            (upcase (concat (car (split-string (system-name) "\\.")) ".local"))))
-  (should-not (ghostel--local-host-p "ghostel-other-machine.local"))
-  (should-not (ghostel--local-host-p
+  (should-not (ghostel-local-host-p "ghostel-other-machine.local"))
+  (should-not (ghostel-local-host-p
                (concat (car (split-string (system-name) "\\.")) ".example.com")))
-  (should-not (ghostel--local-host-p "remote-server.example.com")))
+  (should-not (ghostel-local-host-p "remote-server.example.com")))
 
 (defun ghostel-test--remote-home (root)
   "Create a temp HOME with ROOT's etc/shell and etc/terminfo pushed into it.
@@ -2407,11 +2904,18 @@ Returns (EXIT-CODE OUTPUT)."
             (should (string-prefix-p "export X=1\n" rc))
             (should-not (string-match-p "old hook" rc))
             (should (string-match-p
-                     "source ~/.local/share/ghostel/etc/shell/ghostel.bash" rc)))
+                     "source ~/.local/share/ghostel/etc/shell/ghostel.bash" rc))
+            (should (string-match-p "\"$TERM\" = 'xterm-rex'" rc)))
+          (should (zerop (car (run "/bin/zsh" "--hook"))))
+          (let ((rc (file-text ".zshrc")))
+            (should (string-match-p
+                     "source ~/.local/share/ghostel/etc/shell/ghostel.zsh" rc))
+            (should (string-match-p "\"$TERM\" = 'xterm-rex'" rc)))
           ;; fish and nushell use drop-in files instead of an rc edit.
           (should (zerop (car (run "/usr/bin/fish" "--hook"))))
-          (should (string-match-p "etc/shell/ghostel.fish"
-                                  (file-text ".config/fish/conf.d/ghostel.fish")))
+          (let ((conf (file-text ".config/fish/conf.d/ghostel.fish")))
+            (should (string-match-p "etc/shell/ghostel.fish" conf))
+            (should (string-match-p "test \"$TERM\" = 'xterm-rex'" conf)))
           ;; The nushell drop-in path is platform-specific (asked from
           ;; `nu' when installed), so take it from the script's report.
           (let ((res (run "/usr/bin/nu" "--hook")))
@@ -2425,6 +2929,95 @@ Returns (EXIT-CODE OUTPUT)."
             (should (= 1 (car res)))
             (should (string-match-p "unsupported login shell" (cadr res)))))
       (delete-directory home t))))
+
+(ert-deftest ghostel-test-shell-scripts-find-own-install ()
+  "A script sets EMACS_GHOSTEL_PATH to its own install when it names none.
+That covers a script sourced through a symlink.  A copy outside an
+install's etc/shell leaves the variable as it was."
+  (let* ((root (directory-file-name (file-truename (ghostel--resource-root))))
+         (home (ghostel-test--remote-home root))
+         (pushed (directory-file-name
+                  (file-truename (expand-file-name ".local/share/ghostel" home))))
+         (flat (expand-file-name "flat" home)))
+    (unwind-protect
+        (cl-flet ((sourced (program args script &optional value)
+                    (let ((process-environment
+                           (cons (if value
+                                     (concat "EMACS_GHOSTEL_PATH=" value)
+                                   "EMACS_GHOSTEL_PATH")
+                                 process-environment)))
+                      (with-temp-buffer
+                        (apply #'call-process program nil t nil
+                               (append args
+                                       (list "-c" (format "source %s; echo \"[$EMACS_GHOSTEL_PATH]\""
+                                                          (shell-quote-argument script)))))
+                        (goto-char (point-max))
+                        (and (re-search-backward "^\\[\\(.*\\)\\]$" nil t)
+                             (match-string 1)))))
+                  (script (dir ext)
+                    (expand-file-name (concat "etc/shell/ghostel." ext) dir)))
+          (make-directory flat)
+          (dolist (spec '(("bash" ("--noprofile" "--norc") "bash")
+                          ("zsh" ("-f") "zsh")
+                          ("fish" ("--no-config") "fish")))
+            (pcase-let ((`(,program ,args ,ext) spec))
+              (when (executable-find program)
+                (should (equal root (sourced program args (script root ext))))
+                (should (equal pushed (sourced program args (script pushed ext))))
+                ;; A value naming no install is replaced, a valid one kept.
+                (should (equal root (sourced program args (script root ext) "/nonexistent")))
+                (should (equal pushed (sourced program args (script root ext) pushed)))
+                (let ((link (expand-file-name (concat "link." ext) flat)))
+                  (make-symbolic-link (script root ext) link t)
+                  (should (equal root (sourced program args link))))
+                (let ((copy (expand-file-name (concat "ghostel." ext) flat)))
+                  (copy-file (script root ext) copy t)
+                  (should (equal "" (sourced program args copy))))))))
+      (delete-directory home t))))
+
+(ert-deftest ghostel-test-ssh-push-follows-symlinks ()
+  "`ghostel ssh' pushes the files behind a tree of symlinks.
+Package managers such as straight and elpaca build such trees."
+  (skip-unless (executable-find "bash"))
+  (let* ((root (ghostel--resource-root))
+         (dir (make-temp-file "ghostel-test-push-" t))
+         (tree (expand-file-name "tree" dir))
+         (home (expand-file-name "home" dir))
+         (bin (expand-file-name "bin" dir))
+         (ssh (expand-file-name "ssh" bin)))
+    (unwind-protect
+        (progn
+          (make-directory (expand-file-name "etc" tree) t)
+          (make-directory home)
+          (make-directory bin)
+          (dolist (sub '("shell" "terminfo"))
+            (make-symbolic-link (expand-file-name (concat "etc/" sub) root)
+                                (expand-file-name (concat "etc/" sub) tree)))
+          ;; A fake ssh that runs the remote command locally under HOME.
+          (with-temp-file ssh
+            (insert "#!/bin/sh\nfor a; do last=$a; done\nHOME=$FAKE_HOME exec sh -c \"$last\"\n"))
+          (set-file-modes ssh #o755)
+          (let* ((process-environment
+                  (append (list (concat "EMACS_GHOSTEL_PATH=" tree)
+                                (concat "FAKE_HOME=" home)
+                                (concat "PATH=" bin path-separator (getenv "PATH")))
+                          process-environment))
+                 (hashes (with-temp-buffer
+                           (call-process
+                            "bash" nil t nil "--noprofile" "--norc" "-c"
+                            (format "source %s; __ghostel_ssh_push '' host >/dev/null; __ghostel_ssh_hash; printf '' | cksum | awk '{print $1}'"
+                                    (shell-quote-argument
+                                     (expand-file-name "etc/shell/ghostel.bash" tree))))
+                           (split-string (buffer-string) "\n" t)))
+                 (bash (expand-file-name
+                        ".local/share/ghostel/etc/shell/ghostel.bash" home)))
+            (should (file-regular-p bash))
+            (should-not (file-symlink-p bash))
+            (should (file-exists-p (expand-file-name ".terminfo/x/xterm-ghostty" home)))
+            ;; The hash covers the files behind the links.
+            (should (= 2 (length hashes)))
+            (should-not (equal (car hashes) (cadr hashes)))))
+      (delete-directory dir t))))
 
 (ert-deftest ghostel-test-remote-login-script ()
   "`etc/shell/remote/login.sh' execs the login shell with the local bootstrap env."

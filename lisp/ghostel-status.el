@@ -26,7 +26,7 @@
 (declare-function alert "alert")
 (declare-function spinner-start "spinner")
 (declare-function spinner-stop "spinner")
-(declare-function ghostel--buffer-focused-p "ghostel")
+(declare-function ghostel-buffer-focused-p "ghostel")
 (declare-function ghostel--cycle "ghostel")
 (declare-function ghostel-buffer-list "ghostel")
 (declare-function ghostel--defer "ghostel")
@@ -52,8 +52,9 @@ current.  Remove `ghostel-ding' to silence the bell."
 Each function is called with TITLE and BODY, strings, the originating
 terminal buffer current.  Runs for OSC 9 / OSC 777, TITLE empty for
 OSC 9, and through `ghostel-status-notify' for program status changes.
-OSC 9 / OSC 777 are skipped from a program's first OSC 7501 report until
-its root `clear', the next shell-integration prompt or process exit.
+OSC 9 / OSC 777 are skipped from a program's first OSC 7501 report, or
+a non-empty `ghostel-set-program-status', until its root `clear', an empty
+`ghostel-set-program-status', the next shell-integration prompt or process exit.
 Runs via `run-at-time', so handlers may block without stalling the terminal."
   :type 'hook
   :group 'ghostel)
@@ -87,13 +88,13 @@ and `ghostel-status-next'."
               (const working) (const idle))
   :group 'ghostel)
 
-(defcustom ghostel-status-auto-acknowledge 'input
-  "When a terminal's `done' and `error' records are dropped.
-`input' when you send input to the terminal, `seen' as soon as it is
-the buffer you are looking at, nil only by the command
-`ghostel-status-acknowledge' or the program itself."
-  :type '(choice (const :tag "On input" input)
-                 (const :tag "When seen" seen)
+(defcustom ghostel-status-auto-acknowledge 'seen
+  "When a terminal's `done' and `error' records are acknowledged.
+`seen' as soon as it is the buffer you are looking at or you send it
+input, `input' only when you send input to the terminal, nil only by
+the command `ghostel-status-acknowledge' or the program itself."
+  :type '(choice (const :tag "When seen" seen)
+                 (const :tag "On input" input)
                  (const :tag "Never" nil))
   :group 'ghostel)
 
@@ -149,7 +150,11 @@ A key of `spinner-types' from spinner.el, or nil for the plain
 
 (defvar-local ghostel-status--osc7501-seen nil
   "Non-nil while the program reports its status with OSC 7501.
-Set by a report, cleared by a root `clear', a new prompt, process exit or RIS.")
+Set by a report or a non-empty `ghostel-set-program-status', cleared by a
+root `clear', an empty one, a new prompt, process exit or RIS.")
+
+(defvar ghostel-status-inhibit-notify nil
+  "Non-nil while status changes must not notify.")
 
 (defun ghostel-default-notify (title body)
   "Show TITLE and BODY with `alert', else `message'.
@@ -244,14 +249,23 @@ Each element is (ID . RECORD); see `ghostel-program-status-functions'.")
            (string-prefix-p prefix (car entry)))))))
 
 (defun ghostel-status--drop-running ()
-  "Remove `working' and `blocked' records, at a new prompt or process exit."
+  "Remove all but `done' and `error' records, at a new prompt or process exit."
   (setq ghostel-status--osc7501-seen nil)
   (ghostel-status--remove-if
-   (lambda (entry) (memq (plist-get (cdr entry) :state) '(working blocked)))))
+   (lambda (entry) (not (memq (plist-get (cdr entry) :state) '(done error))))))
 
 (defun ghostel-status-acknowledge ()
-  "Drop the `done' and `error' records of the current terminal."
+  "Drop the `done' and `error' records of the current terminal.
+The root record of a program still reporting its status (OSC 7501)
+becomes `idle' instead, with its app and title."
   (interactive)
+  (let ((root (cdr (assoc "" ghostel-program-status))))
+    (when (and ghostel-status--osc7501-seen
+               (memq (plist-get root :state) '(done error)))
+      (ghostel-status--set "" (ghostel-status--record
+                               'idle
+                               :app (plist-get root :app)
+                               :title (plist-get root :title)))))
   (ghostel-status--remove-if
    (lambda (entry) (memq (plist-get (cdr entry) :state) '(done error)))))
 
@@ -259,7 +273,7 @@ Each element is (ID . RECORD); see `ghostel-program-status-functions'.")
   "Acknowledge when `ghostel-status-auto-acknowledge' is `seen' and looked at."
   (when (and (eq ghostel-status-auto-acknowledge 'seen)
              ghostel-program-status
-             (ghostel--buffer-focused-p (current-buffer)))
+             (ghostel-buffer-focused-p (current-buffer)))
     (ghostel-status-acknowledge)))
 
 (defun ghostel-status--kill-buffer ()
@@ -300,11 +314,14 @@ dropped by `ghostel-status-acknowledge' leaves the walk."
                   "No terminal needs attention"
                   "Only this terminal needs attention"))
 
-(defun ghostel-status-app (id)
-  "Return the app of record ID, inherited from the nearest ancestor that has one."
-  (or (plist-get (cdr (assoc id ghostel-program-status)) :app)
-      (and (not (string-empty-p id))
-           (ghostel-status-app (string-trim-right id "/?[^/]*")))))
+(defun ghostel-status-app (id &optional records)
+  "Return the app of record ID, inherited from the nearest ancestor that has one.
+With ID \"\", the app of the terminal's program.
+RECORDS is the (ID . RECORD) list to search, default `ghostel-program-status'."
+  (let ((records (or records ghostel-program-status)))
+    (or (plist-get (cdr (assoc id records)) :app)
+        (and (not (string-empty-p id))
+             (ghostel-status-app (string-trim-right id "/?[^/]*") records)))))
 
 (defun ghostel-status--record (state &rest props)
   "Return a record plist with STATE and the non-nil values in PROPS."
@@ -317,6 +334,19 @@ dropped by `ghostel-status-acknowledge' leaves the walk."
 (defconst ghostel-status--kinds '(permission question auth)
   "OSC 7501 kinds accepted from the native module.")
 
+(defun ghostel-status--valid-record (record)
+  "Return the record plist RECORD with its values checked.
+An unknown state becomes `idle'; an invalid or unknown kind is dropped."
+  (let ((state (plist-get record :state))
+        (progress (plist-get record :progress)))
+    (ghostel-status--record
+     (if (memq state ghostel-status--urgency) state 'idle)
+     :kind (car (memq (plist-get record :kind) ghostel-status--kinds))
+     :progress (and (natnump progress) (<= progress 100) progress)
+     :app (plist-get record :app)
+     :title (plist-get record :title)
+     :msg (plist-get record :msg))))
+
 (defun ghostel--osc-program-status (state id kind progress app title msg)
   "Apply an OSC 7501 report from the native module.
 STATE is the state name.  ID, KIND, APP, TITLE and MSG are strings or nil;
@@ -327,11 +357,36 @@ PROGRESS is an integer or nil."
         (ghostel-status--clear id)
       (setq ghostel-status--osc7501-seen t)
       (ghostel-status--set
-         id (ghostel-status--record state
-                                    :kind (car (memq (intern-soft kind)
-                                                     ghostel-status--kinds))
-                                    :progress progress :app app
-                                    :title title :msg msg)))))
+       id (ghostel-status--valid-record
+           (list :state state :kind (intern-soft kind) :progress progress
+                 :app app :title title :msg msg))))))
+
+(defun ghostel-set-program-status (records &optional quiet)
+  "Replace the current terminal's program status records with RECORDS.
+For a bridged terminal whose far end keeps the records.  RECORDS is a list
+of (ID . RECORD), most recently updated first: ID a string, \"\" for the root,
+RECORD a plist as described in `ghostel-program-status-functions'.
+An unknown state counts as `idle'. An unknown or invalid kind is dropped.
+`ghostel-program-status-functions' runs only for records added, changed
+or removed.  With non-nil QUIET none of these changes notifies."
+  (let* ((new (seq-take
+               (mapcar (lambda (entry)
+                         (cons (car entry)
+                               (ghostel-status--valid-record (cdr entry))))
+                       records)
+               ghostel-status--max-records))
+         (old ghostel-program-status)
+         (ghostel-status-inhibit-notify (or quiet ghostel-status-inhibit-notify)))
+    (setq ghostel-program-status new
+          ghostel-status--osc7501-seen (and new t))
+    (dolist (entry old)
+      (unless (assoc (car entry) new)
+        (ghostel-status--change (car entry) (cdr entry) nil)))
+    (pcase-dolist (`(,id . ,record) new)
+      (let ((was (cdr (assoc id old))))
+        (unless (equal was record)
+          (ghostel-status--change id was record))))
+    (ghostel-status--acknowledge-seen)))
 
 (defun ghostel--osc-progress (state progress)
   "Apply a ConEmu OSC 9;4 report from the native module to the root record.
@@ -364,11 +419,13 @@ libghostty reports `clear' for every record on RIS by itself."
 (defvar ghostel-status--spinner-available (locate-library "spinner")
   "Non-nil when spinner.el was on `load-path' at load time.")
 
-(defun ghostel-status--describe (entry)
-  "Return the message, title or app of the (ID . RECORD) ENTRY, or nil."
+(defun ghostel-status--describe (entry records)
+  "Return the message, title or app of the (ID . RECORD) ENTRY, or nil.
+An entry without an app inherits one from an ancestor in RECORDS."
   (or (plist-get (cdr entry) :msg)
       (plist-get (cdr entry) :title)
-      (ghostel-status-app (car entry))))
+      ;; ENTRY first, so a record with the same ID never lends its app.
+      (ghostel-status-app (car entry) (cons entry records))))
 
 (defun ghostel-status--labels-alist ()
   "Return the label alist `ghostel-status-mode-line-labels' selects."
@@ -380,13 +437,11 @@ libghostty reports `clear' for every record on RIS by itself."
               ghostel-status-word-labels))
     (alist alist)))
 
-(defun ghostel-status--label (entries &optional tip)
-  "Return the mode-line text for the (ID . RECORD) list ENTRIES, or nil.
+(defun ghostel-status--label (entries tip)
+  "Return the label for the (ID . RECORD) list ENTRIES, or nil.
 The first entry's record gives the state; the others only add to the count.
-TIP is the list of help-echo lines, by default what
-`ghostel-status--describe' says of each entry."
+TIP is the list of help-echo lines."
   (let* ((record (cdar entries))
-         (tip (or tip (delq nil (mapcar #'ghostel-status--describe entries))))
          (state (plist-get record :state))
          (progress (plist-get record :progress))
          (kind (plist-get record :kind))
@@ -397,16 +452,13 @@ TIP is the list of help-echo lines, by default what
          (count (length entries))
          (several (> count 1)))
     (when spec
-      ;; The mode line reads "%]" as a construct; a bare percent is lost.
       (propertize (concat
                    " "
-                   (string-replace
-                    "%" "%%"
-                    (format-spec spec `((?p . ,(or progress 0))
-                                        (?k . ,(if kind (symbol-name kind) ""))
-                                        (?n . ,count)
-                                        (?c . ,(if several count ""))
-                                        (?x . ,(if several (format " ×%d" count) ""))))))
+                   (format-spec spec `((?p . ,(or progress 0))
+                                       (?k . ,(if kind (symbol-name kind) ""))
+                                       (?n . ,count)
+                                       (?c . ,(if several count ""))
+                                       (?x . ,(if several (format " ×%d" count) "")))))
                   'face (pcase state
                           ('blocked 'warning)
                           ('error 'error)
@@ -416,7 +468,7 @@ TIP is the list of help-echo lines, by default what
 (defun ghostel-status--labels (items)
   "Return one label per distinct label among ITEMS, counted, or nil.
 ITEMS are (ENTRY . TIP) most urgent first, ENTRY an (ID . RECORD) and
-TIP its help-echo line, nil for what `ghostel-status--describe' says."
+TIP its help-echo line or nil."
   (let ((parts (delq nil (mapcar
                           (lambda (group)
                             (ghostel-status--label
@@ -424,20 +476,26 @@ TIP its help-echo line, nil for what `ghostel-status--describe' says."
                              (delq nil (mapcar #'cdr (cdr group)))))
                           (seq-group-by
                            (lambda (item)
-                             (ghostel-status--label (list (car item)) '("")))
+                             (ghostel-status--label (list (car item)) nil))
                            items)))))
     (and parts (apply #'concat parts))))
 
-(defun ghostel-status--text ()
-  "Return the mode-line text for the records of the current terminal, or nil.
-One label per distinct label, most urgent first, counted when several
-records read the same."
-  (ghostel-status--labels
-   (mapcar #'list (seq-sort-by
-                   (lambda (entry)
-                     (cl-position (plist-get (cdr entry) :state)
-                                  ghostel-status--urgency))
-                   #'< ghostel-program-status))))
+(defun ghostel-status-label (records)
+  "Return the mode-line label for RECORDS, or nil if none.
+RECORDS is a list of (ID . RECORD) as `ghostel-set-program-status' takes;
+it may mix terminals and repeat IDs.  A record without an app inherits
+that of the first ancestor ID in RECORDS that has one."
+  (let ((records (mapcar (lambda (entry)
+                           (cons (car entry)
+                                 (ghostel-status--valid-record (cdr entry))))
+                         records)))
+    (ghostel-status--labels
+     (mapcar (lambda (entry)
+               (cons entry (ghostel-status--describe entry records)))
+             (seq-sort-by (lambda (entry)
+                            (cl-position (plist-get (cdr entry) :state)
+                                         ghostel-status--urgency))
+                          #'< records)))))
 
 (defun ghostel-status-mode-line (_id _old _new)
   "Show the program status in `mode-line-process'.
@@ -458,7 +516,10 @@ lone root record working without a percentage runs a spinner when
       (when ghostel--spinner-active
         (ignore-errors (spinner-stop))
         (setq ghostel--spinner-active nil))
-      (setq ghostel--mode-line-status (ghostel-status--text)))
+      ;; Double each % for the mode line, keeping its text properties.
+      (setq ghostel--mode-line-status
+            (when-let* ((text (ghostel-status-label ghostel-program-status)))
+              (replace-regexp-in-string "%" (lambda (m) (concat m m)) text t t))))
     (ghostel--mode-line-refresh)))
 
 
@@ -467,11 +528,13 @@ lone root record working without a percentage runs a spinner when
 (defun ghostel-status-attention-p (old new)
   "Non-nil when a record changing from OLD to NEW needs your attention.
 That is, NEW enters a `ghostel-status-notify-states' state OLD did not
-have, and the current buffer is not the one being looked at."
+have, the current buffer is not the one being looked at, and
+`ghostel-status-inhibit-notify' is nil."
   (let ((state (plist-get new :state)))
-    (and (memq state ghostel-status-notify-states)
+    (and (not ghostel-status-inhibit-notify)
+         (memq state ghostel-status-notify-states)
          (not (eq state (plist-get old :state)))
-         (not (ghostel--buffer-focused-p (current-buffer))))))
+         (not (ghostel-buffer-focused-p (current-buffer))))))
 
 (defun ghostel-status-notify (id old new)
   "Notify when record ID changing from OLD to NEW needs attention.
@@ -520,7 +583,9 @@ else the newest record that does; TIP names BUFFER and the record."
                              :key (lambda (entry)
                                     (plist-get (cdr entry) :state))))))
       (cons entry (format "%s: %s" (buffer-name)
-                          (or (ghostel-status--describe entry) state))))))
+                          (or (ghostel-status--describe
+                               entry ghostel-program-status)
+                              state))))))
 
 (defun ghostel-status--indicator-text ()
   "Return one label per distinct terminal label, with its count, or nil.

@@ -22,6 +22,7 @@
 (declare-function ghostel--cursor-row-input-start "ghostel")
 (declare-function ghostel--ensure-ghostel-buffer "ghostel")
 (declare-function ghostel--invalidate "ghostel")
+(declare-function ghostel--leave-input-mode "ghostel")
 (declare-function ghostel--leave-readonly-state "ghostel")
 (declare-function ghostel--mode-line-refresh "ghostel")
 (declare-function ghostel--mode-line-tag-make "ghostel")
@@ -44,7 +45,7 @@
 (defvar ghostel--input-mode)
 (defvar ghostel--mode-line-tag)
 (defvar ghostel--term)
-(defvar ghostel-semi-char-mode-map)
+(defvar ghostel--term-cols)
 
 
 ;;; Customization
@@ -197,7 +198,9 @@ literal newline in the input for multi-line prompts."
   "C-a"        #'ghostel-beginning-of-input-or-line
   "TAB"        #'ghostel-line-mode-complete-at-point
   "<tab>"      #'ghostel-line-mode-complete-at-point
-  "<remap> <self-insert-command>" #'ghostel-line-mode-self-insert)
+  "<remap> <self-insert-command>" #'ghostel-line-mode-self-insert
+  "<remap> <kill-line>" #'ghostel-line-mode-kill-line
+  "<remap> <move-end-of-line>" #'ghostel-line-mode-end-of-input-or-line)
 
 (defun ghostel-line-mode-send-or-open-link ()
   "Follow the link at point, or send the current line-mode input."
@@ -241,6 +244,32 @@ read-only scrollback portion, mirroring `ghostel-line-mode-self-insert'."
       (goto-char end)))
   (insert "\n"))
 
+(defun ghostel--line-mode-in-input (fn)
+  "Call FN narrowed to the input when point is inside it, else plainly."
+  (let ((start (and (markerp ghostel--line-input-start)
+                    (marker-position ghostel--line-input-start)))
+        (end (and (markerp ghostel--line-input-end)
+                  (marker-position ghostel--line-input-end))))
+    (if (and start end (<= start (point) end))
+        (save-restriction
+          (narrow-to-region start end)
+          (funcall fn))
+      (funcall fn))))
+
+(defun ghostel-line-mode-kill-line (&optional arg)
+  "Like `kill-line' with ARG, but within the input when point is in it.
+At the end of the input, kill nothing."
+  (interactive "P")
+  (ghostel--line-mode-in-input
+   (lambda ()
+     (unless (and (eobp) (> (prefix-numeric-value arg) 0))
+       (kill-line arg)))))
+
+(defun ghostel-line-mode-end-of-input-or-line (&optional arg)
+  "Like `move-end-of-line' with ARG, but within the input when point is in it."
+  (interactive "^p")
+  (ghostel--line-mode-in-input (lambda () (move-end-of-line arg))))
+
 (defun ghostel--line-mode-prompt-on-screen-p ()
   "Return non-nil when a real OSC 133 prompt char sits on the cursor's row.
 Only a `ghostel-prompt' property counts (no regex or cursor fallback),
@@ -264,17 +293,16 @@ WINDOW's buffer must be current."
              (= wp ghostel--cursor-char-pos))
         (= wp (point-max)))))
 
-(defun ghostel--line-mode-apply-readonly (marker-pos)
-  "Mark `[point-min, MARKER-POS)' read-only with the rear-nonsticky trick.
-The non-sticky flag lands on the last protected character so
-insertion at MARKER-POS itself stays legal while edits inside the
-region still signal `text-read-only'.  Setting `rear-nonsticky' to
-t also stops typed input from inheriting the prompt char's `face'
-\(and any other rendered-style properties libghostty painted on
-it) — without this, text typed after a colored prompt picks up
-the prompt's color until RET."
+(defun ghostel--line-mode-apply-readonly (marker-pos end-pos)
+  "Mark everything outside `[MARKER-POS, END-POS)' read-only.
+Text after END-POS, such as an app's suggestion or status rows, is
+renderer-owned like the scrollback.  Insertion at END-POS stays legal
+because `read-only' is not front-sticky.  Insertion at MARKER-POS stays
+legal because the last character before it is rear-nonsticky, which
+also stops typed input from inheriting the prompt's `face'."
   (let ((inhibit-read-only t))
     (put-text-property (point-min) marker-pos 'read-only t)
+    (put-text-property end-pos (point-max) 'read-only t)
     (when (> marker-pos (point-min))
       (put-text-property (1- marker-pos) marker-pos
                          'rear-nonsticky t))))
@@ -300,6 +328,44 @@ the shell, etc.) intact."
     (let ((inhibit-read-only t)
           (inhibit-modification-hooks t))
       (delete-region start (point-max)))))
+
+(defun ghostel--line-mode-unwrap ()
+  "Remove the display-only line breaks from the input."
+  (remove-overlays (point-min) (point-max) 'ghostel-line-wrap t))
+
+(defun ghostel--line-mode-wrap (&rest _)
+  "Break input wider than the terminal into rows with display-only newlines."
+  (when (eq ghostel--input-mode 'line)
+    (save-restriction
+      (widen)
+      (ghostel--line-mode-unwrap)
+      (when-let* (((markerp ghostel--line-input-start))
+                  (start (marker-position ghostel--line-input-start))
+                  (end (marker-position ghostel--line-input-end))
+                  (cols ghostel--term-cols)
+                  ((> cols 0)))
+        (save-excursion
+          (goto-char start)
+          (forward-line 0)
+          (while (< (point) end)
+            (let ((row (point)))
+              ;; Narrowed, columns count from the start of the row.
+              (narrow-to-region row (point-max))
+              ;; A wide character straddling the edge moves to the next
+              ;; row, unless it is the only one on this row.
+              (when (and (> (move-to-column cols) cols)
+                         (> (1- (point)) row))
+                (backward-char))
+              (widen)
+              ;; Zero-width characters stay with the one they follow.
+              (while (and (not (eolp)) (zerop (char-width (char-after))))
+                (forward-char))
+              (cond ((eolp) (forward-line 1))
+                    ((<= start (point) end)
+                     (let ((ov (make-overlay (1- (point)) (point))))
+                       (overlay-put ov 'ghostel-line-wrap t)
+                       (overlay-put ov 'evaporate t)
+                       (overlay-put ov 'after-string "\n")))))))))))
 
 (defun ghostel--line-mode-snapshot ()
   "Capture in-progress input plus point/mark offsets and clear the input region.
@@ -327,8 +393,10 @@ bar below the prompt — stays untouched."
         ;; native redraw, and the re-insert in `ghostel--line-mode-restore'
         ;; are renderer bookkeeping, not user edits.  `restore' re-arms.
         (setq buffer-undo-list t)
+        (ghostel--line-mode-unwrap)
         (let ((inhibit-read-only t))
           (delete-region start-pos end-pos))
+        (ghostel--line-mode-hide-suggestion)
         (list :input input
               :point-offset point-offset
               :mark-offset mark-offset)))))
@@ -368,7 +436,7 @@ was inside the input region, and left untouched otherwise."
               (insert input)))
           (let ((start-pos (marker-position ghostel--line-input-start))
                 (end-pos (marker-position ghostel--line-input-end)))
-            (ghostel--line-mode-apply-readonly start-pos)
+            (ghostel--line-mode-apply-readonly start-pos end-pos)
             ;; Mark the line-mode input region with `ghostel-input' so
             ;; `ghostel--skip-match-p' skips it on the cursor's
             ;; line — without this, a path the user typed locally
@@ -377,6 +445,10 @@ was inside the input region, and left untouched otherwise."
             ;; `ghostel-line-mode-send'.
             (when (< start-pos end-pos)
               (put-text-property start-pos end-pos 'ghostel-input t))
+            ;; Hide first: a hidden suggestion does not count toward the
+            ;; row width the wrap measures.
+            (ghostel--line-mode-hide-suggestion)
+            (ghostel--line-mode-wrap)
             (let ((po (plist-get snapshot :point-offset))
                   (mo (plist-get snapshot :mark-offset)))
               (when po
@@ -451,14 +523,15 @@ in line mode (the interactive entry validates these)."
       (use-local-map ghostel-line-mode-map)
       (setq ghostel--mode-line-tag (ghostel--mode-line-tag-make 'line ":Line"))
       (ghostel--mode-line-refresh)
-      ;; Protect everything before the input marker with a read-only
-      ;; text property so commands that would modify the buffer
+      ;; Protect everything outside the input with a read-only text
+      ;; property so commands that would modify the buffer
       ;; (self-insert, delete-char, yank, …) signal `text-read-only'
-      ;; when point is in the scrollback / previous output region.
+      ;; when point is in the scrollback or the rows after the input.
       ;; The redraw path binds `inhibit-read-only' so it is
       ;; unaffected.
       (ghostel--line-mode-apply-readonly
-       (marker-position ghostel--line-input-start))
+       (marker-position ghostel--line-input-start)
+       (marker-position ghostel--line-input-end))
       ;; Make sure the adopted input carries `ghostel-input' (the
       ;; renderer should have applied it for PTY-typed cells; reapply
       ;; for consistency, and so URL detection skips the region even
@@ -471,6 +544,11 @@ in line mode (the interactive entry validates these)."
       ;; Place point at end of (any adopted) input so the user
       ;; continues typing where the shell left them.
       (goto-char (marker-position ghostel--line-input-end))
+      ;; `add-hook' prepends, so the suggestion is hidden before the wrap.
+      (add-hook 'after-change-functions #'ghostel--line-mode-wrap nil t)
+      (add-hook 'after-change-functions #'ghostel--line-mode-hide-suggestion nil t)
+      (ghostel--line-mode-hide-suggestion)
+      (ghostel--line-mode-wrap)
       ;; Arm undo recording now that the entry plumbing is done, so the
       ;; user's first edit is the first thing recorded.
       (setq buffer-undo-list nil)
@@ -479,10 +557,10 @@ in line mode (the interactive entry validates these)."
 
 (defun ghostel-line-mode (&optional force)
   "Switch to line mode — edit input locally, send to shell on RET.
-The user types into an editable region between the last prompt and
-`point-max'.  Full Emacs editing (yank, `kill-word', transpose,
+The user types into an editable region after the last prompt; the text
+around it is read-only.  Full Emacs editing (yank, `kill-word', transpose,
 etc.) works.  Pressing \\[ghostel-line-mode-send] sends the input
-to the shell in one write.
+to the shell in one write.  Input wider than the terminal wraps.
 
 Completion runs against the editable input and follows OSC 7 / TRAMP
 directory tracking.  The terminal stays live while output streams
@@ -532,6 +610,83 @@ past the input region (status bar, etc.) is never read."
         (buffer-substring-no-properties start end)
       "")))
 
+(defun ghostel--fg-color (pos)
+  "Return the foreground color string of the cell at POS, or nil."
+  (let ((face (get-text-property pos 'face)))
+    (cond ((and (consp face) (plist-member face :foreground))
+           (plist-get face :foreground))
+          ((facep face) (face-foreground face nil t)))))
+
+(defun ghostel--greyed-out-p (color)
+  "Non-nil when COLOR is a dim, low-saturation grey.
+That separates an autosuggestion from a saturated syntax-highlight color.
+A `#rrggbb' COLOR is read as is; `color-values' would approximate it to
+the frame's palette on a terminal frame."
+  (when-let* ((rgb (cond ((not (stringp color)) nil)
+                         ((string-match-p "\\`#[[:xdigit:]]\\{6\\}\\'" color)
+                          (mapcar (lambda (i)
+                                    (string-to-number
+                                     (substring color i (+ i 2)) 16))
+                                  '(1 3 5)))
+                         (t (mapcar (lambda (v) (/ v 257))
+                                    (ignore-errors (color-values color)))))))
+    (let ((mx (apply #'max rgb))
+          (mn (apply #'min rgb)))
+      (and (< mx 192)                   ; dim (channels are 0-255)
+           (< (- mx mn) 51)))))         ; grey
+
+(defun ghostel--suggestion-p (beg end ref)
+  "Non-nil when [BEG, END) looks like an app-drawn autosuggestion.
+That is one greyed-out face from BEG to END whose color differs from the
+color at REF.  Single spaces between words may be unstyled, as the
+renderer drops a style a space cannot show.  A leading cell in inverse video,
+an app's own cursor drawn on the suggestion's first character, is skipped."
+  (let ((face (get-text-property beg 'face)))
+    (when (and (consp face) (plist-get face :inverse-video)
+               (< (1+ beg) end))
+      (setq beg (1+ beg))))
+  (let ((face (get-text-property beg 'face))
+        (color (ghostel--fg-color beg))
+        (pos beg))
+    (and (< beg end)
+         color
+         (not (equal color (ghostel--fg-color ref)))
+         (ghostel--greyed-out-p color)
+         (progn
+           (while (and (< pos end)
+                       (or (equal (get-text-property pos 'face) face)
+                           (and (eq (char-after pos) ?\s)
+                                (null (get-text-property pos 'face))
+                                (< (1+ pos) end)
+                                (equal (get-text-property (1+ pos) 'face)
+                                       face))))
+             (setq pos (next-single-property-change pos 'face nil end)))
+           (>= pos end)))))
+
+(defun ghostel--line-mode-hide-suggestion (&rest _)
+  "Hide an app-drawn autosuggestion after a non-empty line-mode input.
+The app never sees line-mode typing, so its suggestion is stale once the
+user types.  The suggestion is the text from the input end to the row's
+last non-blank character when `ghostel--suggestion-p' accepts it."
+  (save-restriction
+    (widen)
+    (remove-overlays (point-min) (point-max) 'ghostel-suggestion t)
+    (let ((start (and (markerp ghostel--line-input-start)
+                      (marker-position ghostel--line-input-start)))
+          (end (and (markerp ghostel--line-input-end)
+                    (marker-position ghostel--line-input-end))))
+      (when (and start end (< start end) (> start (point-min)))
+        (let ((last (save-excursion
+                      (goto-char end)
+                      (end-of-line)
+                      (skip-chars-backward " \t" end)
+                      (point))))
+          (when (ghostel--suggestion-p end last (1- start))
+            (let ((ov (make-overlay end last nil t nil)))
+              (overlay-put ov 'ghostel-suggestion t)
+              (overlay-put ov 'invisible t)
+              (overlay-put ov 'evaporate t))))))))
+
 (defun ghostel--line-mode-delete-input ()
   "Delete the current in-progress input from the buffer.
 Removes only the region between the start and end markers; content
@@ -574,13 +729,15 @@ it from the buffer before calling this, so no double-send happens.
 Forces a final redraw so the buffer truncation done at entry is
 re-materialized from libghostty.
 
-When PAUSE is non-nil, skip forwarding pending input to the PTY,
-skip the readline-clearing backspaces (the alt-screen TUI would receive them),
-and skip the trailing redraw; used by `ghostel--line-mode-pause',
-which discards any type-ahead and runs inside `ghostel--redraw-now'."
+When PAUSE is non-nil, skip forwarding pending input to the PTY, the
+readline-clearing backspaces (the alt-screen TUI would receive them) and
+the trailing redraw.  Used by `ghostel--line-mode-pause' inside
+`ghostel--redraw-now' and by `ghostel--init-buffer' replacing the terminal."
   ;; Undo is off outside line mode; disable it before the teardown edits
   ;; below so none of them are recorded.
   (setq buffer-undo-list t)
+  (remove-hook 'after-change-functions #'ghostel--line-mode-wrap t)
+  (ghostel--line-mode-unwrap)
   (unless pause
     (let ((input (ghostel--line-mode-input-text)))
       ;; Erase the adopted prefix from the shell's readline before
@@ -590,6 +747,8 @@ which discards any type-ahead and runs inside `ghostel--redraw-now'."
       (when (> (length input) 0)
         (ghostel--write-pty ghostel--term input))))
   (ghostel--line-mode-delete-input)
+  (remove-hook 'after-change-functions #'ghostel--line-mode-hide-suggestion t)
+  (remove-overlays (point-min) (point-max) 'ghostel-suggestion t)
   ;; Drop the `read-only' and `rear-nonsticky' properties that
   ;; protected the scrollback region during line mode; the caller's
   ;; `ghostel--sync-read-only' restores the buffer-wide barrier.
@@ -620,13 +779,7 @@ which discards any type-ahead and runs inside `ghostel--redraw-now'."
 Called by `ghostel--line-mode-pre-redraw' on a 1049/1047 transition into
 the alt screen.  Arms `ghostel--line-mode-paused' so the alt-screen-off cycle
 re-enters line mode at the new prompt."
-  (ghostel--line-mode-teardown 'pause)
-  (setq ghostel--char-mode-override-active nil)
-  (setq ghostel--input-mode 'semi-char)
-  (ghostel--sync-read-only)
-  (use-local-map ghostel-semi-char-mode-map)
-  (setq ghostel--mode-line-tag nil)
-  (ghostel--mode-line-refresh)
+  (ghostel--leave-input-mode t)
   (setq ghostel--line-mode-paused
         (list :input "" :point-offset nil :mark-offset nil))
   (message "Line mode paused; resumes when the TUI exits (%s to force now)"

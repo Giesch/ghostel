@@ -4,7 +4,7 @@
 
 ;; Author: Daniel Kraus <daniel@kraus.my>
 ;; URL: https://github.com/dakra/ghostel
-;; Version: 0.60.0
+;; Version: 0.68.0
 ;; Keywords: terminals
 ;; Package-Requires: ((emacs "28.1") (compat "30.1.0.1"))
 ;; SPDX-License-Identifier: GPL-3.0-or-later
@@ -75,7 +75,7 @@
 ;; Native module:
 ;;
 ;;   A pre-built binary is downloaded automatically on first use.
-;;   To build from source instead (requires exactly Zig 0.17.0), run
+;;   To build from source instead (requires Zig 0.17.x), run
 ;;   zig build --prefix . from the project root, or M-x ghostel-module-compile.
 ;;   M-x ghostel-download-module re-fetches the pre-built binary.
 ;;
@@ -114,10 +114,11 @@
   :prefix "ghostel-")
 
 (defcustom ghostel-shell
-  ;; Read past any buffer-local `process-environment' (e.g. envrc, buffer-env)
-  (or (let ((process-environment (default-value 'process-environment)))
-        (getenv "SHELL"))
-      "/bin/sh")
+  (or (default-value 'explicit-shell-file-name)
+      ;; Read past any buffer-local `process-environment' (e.g. envrc, buffer-env)
+      (let ((process-environment (default-value 'process-environment)))
+        (or (getenv "ESHELL") (getenv "SHELL")))
+      shell-file-name)
   "Shell program to run in the terminal.
 
 Either a string (just the executable path) or a list whose first
@@ -153,10 +154,10 @@ to avoid silent yank drops when the option is disabled.
 
 Set to \"xterm-256color\" to fall back to a generic terminal.  When
 `ghostel-term' is not \"xterm-ghostty\", the bundled terminfo and
-`TERM_PROGRAM=ghostty' are not advertised, so nothing claims to be
-Ghostty.  This is also the right setting if outbound `ssh' from a
-ghostel buffer trips up on remote hosts that lack the xterm-ghostty
-terminfo entry."
+`TERM_PROGRAM=ghostty' are not advertised and XTVERSION queries are
+answered as \"libghostty\", so nothing claims to be Ghostty.  This is
+also the right setting if outbound `ssh' from a ghostel buffer trips
+up on remote hosts that lack the xterm-ghostty terminfo entry."
   :type '(choice (const :tag "Ghostty (recommended)" "xterm-ghostty")
                  (const :tag "Generic xterm-256color" "xterm-256color")
                  (string :tag "Other")))
@@ -238,8 +239,7 @@ README for the full design and per-call escape hatch."
 
 (defcustom ghostel-max-scrollback (* 5 1024 1024)  ; 5MB
   "Maximum scrollback size in bytes.
-5 MB holds roughly 5,000 rows on a typical 80-column terminal
-\(fewer on wider terminals — the cost scales with column count).
+5 MB holds roughly 7000 rows on a typical 80-column terminal.
 
 The full scrollback is materialized into the Emacs buffer so that
 `isearch', `consult-line', and other buffer-based commands work
@@ -251,7 +251,7 @@ high-throughput output (e.g. `cat huge.log')."
   :type 'integer)
 
 (defcustom ghostel-cell-pixel-scale 'auto
-  "Physical-to-logical pixel ratio for cell-size reporting.
+  "Integer pixel multiplier for cell reporting and image rendering.
 
 Used when answering XTWINOPS queries (CSI 14/16 t) and when telling
 libghostty's kitty graphics protocol the cell dimensions.  Image
@@ -261,27 +261,17 @@ smaller than what the standalone Ghostty terminal would report, they
 either fall back to half-block rendering (timg) or fill more cells
 than expected with upscaled, blocky output (yazi).
 
-`auto' computes the display DPI from `display-mm-width' and
-`display-pixel-width' and uses DPI/96 directly as a float.  Standard
-~96 DPI displays resolve to ~1.0; HiDPI displays (~150 DPI) resolve
-to ~1.5; ~192 DPI displays to ~2.0.  If the display's physical size
-isn't reported (some multi-monitor setups, virtual displays), falls
-back to 1.
+`auto' uses `frame-scale-factor', rounded up to a positive integer.
+Emacs reports this scale on NS and PGTK frames; other display backends
+return 1.  For example, a detected factor of 1.5 selects multiplier 2
+for both reported cell sizes and image pixels.
 
-This is a heuristic — Emacs has no portable API for the OS-level
-backing scale factor, so exact parity with standalone Ghostty
-\(which measures cell size in real physical pixels via the window
-server) requires setting an explicit number here.  Useful overrides:
-the exact `physical_cell_w / default-font-width' ratio (e.g. 2.28) for
-pixel-perfect parity with standalone Ghostty's image rendering, or
-1 to opt out of HiDPI-aware reporting altogether.
-
-Note that `image-scaling-factor' is *not* a useful signal here:
-Emacs's `auto' resolves it from `frame-char-width' (a font-width
-heuristic for image-vs-text scaling), not from the display's DPI
-or backing scale factor."
-  :type '(choice (const :tag "Auto-detect from display DPI" auto)
-                 (number :tag "Explicit ratio")))
+An explicit positive integer overrides automatic detection for both
+reporting and rendering.  Use 2 to force HiDPI images when Emacs
+reports a scale of 1, or 1 to disable HiDPI scaling.  Fractional
+overrides are rejected.  Images still occupy the same terminal cells."
+  :type '(choice (const :tag "Use frame backing scale" auto)
+                 (integer :tag "Explicit multiplier")))
 
 (defcustom ghostel-glyph-scale-floor 0.0
   "Minimum scale for glyphs whose font metrics don't fit the cell.
@@ -338,8 +328,9 @@ Each function is called with (WINDOW FORCE), WINDOW's buffer current.
 A non-nil return skips anchoring WINDOW for this redraw - neither the
 viewport nor point moves - letting point roam off the live cursor while
 the buffer stays in a follow-capable input mode (e.g. evil normal-state
-motion over an animated terminal).  Honor FORCE (deliberate paste/yank
-and mode-switch anchors) by returning nil when it is set."
+motion over an animated terminal).  A return of `keep-point' anchors
+the viewport and leaves only point alone.  Honor FORCE (deliberate
+paste/yank and mode-switch anchors) by returning nil when it is set."
   :type 'hook)
 
 (defcustom ghostel-readonly-enter-hook nil
@@ -348,7 +339,7 @@ and mode-switch anchors) by returning nil when it is set."
 
 (defcustom ghostel-readonly-change-hook nil
   "Hook run after `buffer-read-only' changes in a ghostel buffer.
-Fires on process spawn and exit and on input-mode switches."
+Fires when a terminal starts or ends, and on input-mode switches."
   :type 'hook)
 
 (defcustom ghostel-adaptive-fps t
@@ -376,9 +367,9 @@ call is considered interactive echo and redrawn immediately."
 (defcustom ghostel-buffer-name-function nil
   "Function returning the ghostel buffer name, or nil to leave it unchanged.
 Called in the ghostel buffer with one argument, the terminal TITLE (the
-OSC 2 string; nil when the terminal has no title), on both a title change
-and a `cd' \(OSC 7).  A title clear (empty OSC 0/2) reverts a
-title-derived name to the buffer's original name.
+OSC 2 string; nil when the terminal has no title), on a title change, a
+`cd' \(OSC 7) and by `ghostel-update-buffer-name'.  A title clear (empty
+OSC 0/2) reverts a title-derived name to the buffer's original name.
 Read `default-directory' for the current directory.
 Renames the buffer to the returned string, declining after a manual rename.
 The mode line shows the title independently of this variable;
@@ -485,10 +476,9 @@ command output could silently overwrite your clipboard."
 
 (defcustom ghostel-password-prompt-regex comint-password-prompt-regexp
   "Regex matched against the cursor row to detect a password prompt.
-Used when the libghostty heuristic (canonical mode + echo off via
-`ghostel--pty-password-input-p') can't decide on its own - that is, when
-the local pty's termios was unreadable, or when `ghostel--remote-shell-p'
-indicates a remote shell whose echo state isn't reflected on the local pty."
+Used instead of the libghostty heuristic (canonical mode + echo off via
+`ghostel--pty-password-input-p') when `ghostel--remote-shell-p' indicates a
+remote shell, whose echo state isn't reflected on the local pty."
   :type 'regexp)
 
 (defcustom ghostel-password-prompt-functions
@@ -516,14 +506,11 @@ ghostel was spawned through TRAMP, so the same handler works for `sudo'
 on the local box and on a remote one:
 
   (defun my-ghostel-auth-source (row)
-    (let* ((user (and row
-                      (string-match
-                       \"\\\\[sudo\\\\] .+ for \\\\([^:]+\\\\):\" row)
-                      (match-string 1 row)))
-           (host (or (file-remote-p default-directory \\='host)
-                     (system-name))))
-      (and user
-           (auth-source-pick-first-password :host host :user user))))
+    (when (and row (string-match-p \"^[[]sudo[]:]\" row))
+      (auth-source-pick-first-password
+       :host (or (file-remote-p default-directory \\='host)
+                 (system-name))
+       :port \"sudo\")))
 
   (add-hook \\='ghostel-password-prompt-functions #\\='my-ghostel-auth-source)"
   :type 'hook)
@@ -808,16 +795,21 @@ to nil to disable the regex fallback entirely (OSC 133 only)."
 (declare-function ghostel--new "ghostel-module")
 (declare-function ghostel--redraw "ghostel-module"
                   (term &optional full force-sync))
+(declare-function ghostel--restore-snapshot "ghostel-module" (term data))
 (declare-function ghostel--set-bold-config "ghostel-module")
 (declare-function ghostel--set-default-colors "ghostel-module")
 (declare-function ghostel--set-palette "ghostel-module")
-(declare-function ghostel--set-size "ghostel-module" (term rows cols &optional cell-w cell-h))
+(declare-function ghostel--set-size "ghostel-module"
+                  (term rows cols &optional cell-w cell-h pixel-scale))
 (declare-function ghostel--write-vt "ghostel-module")
 (declare-function ghostel--write-pty "ghostel-module")
 (declare-function ghostel--pty-password-input-p "ghostel-module" (term))
+(declare-function ghostel--tty-password-input-p "ghostel-module" (path))
 (declare-function ghostel--pty-foreground-pgid "ghostel-module" (term))
 (declare-function ghostel--spawn-native-process "ghostel-module" (term command pipe))
 (declare-function ghostel--kill-native-process "ghostel-module" (term))
+(declare-function ghostel--terminate-native-child "ghostel-module" (child))
+(declare-function ghostel--native-child-pid "ghostel-module" (child))
 
 
 ;; Emacs 29+; registration is `fboundp'-gated in `ghostel-mode'.
@@ -859,6 +851,11 @@ renderer when the terminal is created or a resize is committed.")
   "Committed column count of the native terminal.
 Updated by the native renderer when the terminal is created or a
 resize is committed.")
+
+(defvar-local ghostel--given-size nil
+  "The (COLS . ROWS) last given to the native terminal.
+`ghostel--term-rows' and `ghostel--term-cols' follow when a redraw
+commits it.")
 
 (defvar-local ghostel--repair-pending nil
   "Non-nil after a foreign edit removed rendered text.
@@ -1498,6 +1495,142 @@ A child map, so `ghostel-menu' is not also active via the local map.")
     ["Customize" (customize-group 'ghostel)]))
 
 
+;;; Bridged terminals
+
+;; A bridged terminal has no process.  A client, such as one of a terminal
+;; multiplexer, writes it the output of a terminal elsewhere and receives
+;; what is typed into it.
+
+(defvar-local ghostel--pty-out-function nil
+  "The SEND function of `ghostel-make-terminal', nil without one.
+Replaces `ghostel--process' in terminals whose I/O is bridged elsewhere.")
+
+(defvar-local ghostel--resize-function nil
+  "The RESIZE function of `ghostel-make-terminal', nil without one.")
+
+(defvar-local ghostel--send-files-function nil
+  "The SEND-FILES function of `ghostel-make-terminal', nil without one.")
+
+(defconst ghostel--ended-reset
+  "\e[?2026l\e[?1000l\e[?1002l\e[?1003l\e[?1004l"
+  "Output for a terminal whose program or client is gone.
+It ends a mode 2026 frame, so that it is drawn, and the mouse and focus
+reports, so that the wheel and clicks scroll and select.")
+
+(cl-defun ghostel-make-terminal (buffer-or-name
+                                 &key size send resize send-files)
+  "Make a terminal without a process and return its buffer.
+BUFFER-OR-NAME is a buffer to turn into one, or the name of a new buffer,
+made unique.  A buffer is emptied, and a terminal it has is replaced.
+SIZE is (COLS . ROWS); by default the terminal fits the buffer's window,
+or the selected window, and later only `ghostel-set-size' resizes it.
+Write its output with `ghostel-write-output'.
+
+The other keywords are the client's functions, called in the buffer
+until `ghostel-end-terminal':
+SEND with outbound bytes, typed input and replies, as one unibyte
+string; its errors are ignored.  A paste is one call and must arrive
+without a pause, as zsh ends a paste at a gap longer than KEYTIMEOUT.
+Without SEND the buffer is read-only.
+RESIZE with the size (COLS . ROWS) fitting the buffer's windows, also
+when unchanged.
+SEND-FILES with the local files dropped on or pasted into the terminal,
+instead of pasting their quoted names.  A drop may call it once per file.
+
+Signal an error when the native module is not loaded.  Nothing is asked
+and nothing installed here, so a process filter can call this."
+  (unless (fboundp 'ghostel--new)
+    (error "Ghostel: the native module is not loaded"))
+  (with-current-buffer
+      (if (bufferp buffer-or-name)
+          (ghostel--init-buffer buffer-or-name (cdr size) (car size) t)
+        (ghostel--create buffer-or-name nil (cdr size) (car size) t))
+    (setq ghostel--pty-out-function send
+          ghostel--resize-function resize
+          ghostel--send-files-function send-files)
+    (ghostel--sync-read-only)
+    (current-buffer)))
+
+(defun ghostel-end-terminal ()
+  "End this bridged terminal, whose other side is gone.
+Its client's functions are called no more and input typed in line mode
+is dropped.  The buffer stays as a read-only snapshot, with mouse and
+focus reports off, until `ghostel-make-terminal'."
+  (when (eq ghostel--input-mode 'line)
+    (ghostel--leave-input-mode t))
+  (setq ghostel--pty-out-function nil
+        ghostel--resize-function nil
+        ghostel--send-files-function nil)
+  (ghostel-status--drop-running)
+  (ghostel-write-output ghostel--ended-reset)
+  (ghostel--sync-read-only))
+
+(defun ghostel-write-output (bytes &optional no-reply)
+  "Write BYTES, output of this terminal's program, to the terminal.
+BYTES is a unibyte string.  The terminal's replies to it go where typed
+input goes; with NO-REPLY non-nil they are dropped, for a client whose
+other side answers the program's queries.  The buffer shows the output
+with its next redraw."
+  (when ghostel--term
+    ;; Native callbacks dispatched while parsing (OSC 52;e for one) may
+    ;; select another buffer.
+    (save-current-buffer
+      (let ((ghostel--pty-out-function
+             (if no-reply #'ignore ghostel--pty-out-function)))
+        (ghostel--write-vt ghostel--term bytes)))
+    (ghostel--invalidate)))
+
+(defun ghostel-set-size (size)
+  "Give this terminal SIZE, a cons (COLS . ROWS).
+For a bridged terminal sized elsewhere, as by a multiplexer's server;
+the size its windows ask for goes to its RESIZE function.
+
+Output written after this is read at the new size.  For that the buffer
+is redrawn now, also in copy mode.  Line mode is the exception while no
+window shows the buffer or its redraw is held back: a render then would
+lose the typed input, so the size takes effect with the next redraw and
+output until then is read at the old size."
+  (when ghostel--term
+    (let ((buffer (current-buffer))
+          (same-size (equal size (ghostel-terminal-size))))
+      ;; An unchanged size still passes on the cell size in pixels.
+      (ghostel--set-size-with-cell-dims ghostel--term (cdr size) (car size))
+      (cond
+       (same-size (ghostel--invalidate))
+       ((eq ghostel--input-mode 'line)
+        (ghostel--redraw-now buffer t))
+       ((ghostel--get-render-window buffer)
+        (ghostel--commit-frame buffer))
+       (t
+        (ghostel--commit-frame buffer)
+        ;; That render had no window to measure glyphs in.
+        (setq ghostel--repair-pending t
+              ghostel--pending-redraw t))))))
+
+(defun ghostel-terminal-size ()
+  "Return this terminal's size as (COLS . ROWS), or nil without a terminal.
+It is the size last given to the terminal, also while that waits for a
+redraw to take effect."
+  (or ghostel--given-size
+      (and ghostel--term-cols ghostel--term-rows
+           (cons ghostel--term-cols ghostel--term-rows))))
+
+(defun ghostel-restore-snapshot (data)
+  "Replace this terminal's state with the libghostty snapshot DATA.
+DATA is a unibyte string in the format of ghostel's libghostty version.
+Call this before the terminal has seen any output."
+  (let ((inhibit-read-only t)
+        (inhibit-modification-hooks t))
+    (ghostel--restore-snapshot ghostel--term data))
+  ;; The snapshot's size stays; this reapplies the cell size in pixels.
+  (ghostel--set-size-with-cell-dims ghostel--term
+                                    ghostel--term-rows ghostel--term-cols)
+  (ghostel--apply-palette ghostel--term)
+  (ghostel--apply-bold-config ghostel--term)
+  (setq ghostel--force-next-redraw t)
+  (ghostel--invalidate))
+
+
 ;;; Key sending
 
 (defun ghostel-send-next-key ()
@@ -1519,6 +1652,12 @@ keyboard protocol receives the protocol-correct sequence."
      ((and (integerp event) (< event #x400000))
       (ghostel--send-string (encode-coding-string (string event) 'utf-8)))
      (t (message "ghostel: unrecognized key %S" event)))))
+
+(defun ghostel--pty-out (data)
+  "Send outbound DATA bytes from a terminal without a native PTY."
+  (if ghostel--pty-out-function
+      (funcall ghostel--pty-out-function data)
+    (process-send-string ghostel--process data)))
 
 (defun ghostel--send-string (string)
   "Send STRING as raw bytes to the terminal's PTY.
@@ -1726,7 +1865,8 @@ Also suppresses automatic input-mode switching (point-leave, mark-activation).")
   (and (not ghostel--inhibit-insert-forwarding)
        (ghostel--terminal-input-mode-p)
        ghostel--term
-       (process-live-p ghostel--process)))
+       (or ghostel--pty-out-function
+           (process-live-p ghostel--process))))
 
 (defun ghostel--forward-inserts-p ()
   "Non-nil when foreign buffer edits should be intercepted."
@@ -1784,14 +1924,18 @@ dead terminals and compile-style buffers.  Runs
 
 ;;; Public input API
 
-(defun ghostel-send-string (string)
+(defun ghostel-send-string (string &optional raw)
   "Send STRING to the terminal process in the current ghostel buffer.
 Signals a `user-error' when called outside a ghostel buffer.  STRING
 is passed through unchanged, including any embedded control
-characters; callers are responsible for UTF-8 encoding if needed."
+characters; callers are responsible for UTF-8 encoding if needed.
+With RAW non-nil STRING does not count as typed: the mark, the input
+mode and the scroll position of the windows stay as they are."
   (ghostel--ensure-ghostel-buffer)
-  (ghostel--on-user-input)
-  (ghostel--send-string string))
+  (if raw
+      (ghostel--write-pty ghostel--term string)
+    (ghostel--on-user-input)
+    (ghostel--send-string string)))
 
 (defun ghostel-send-key (key-name &optional mods)
   "Send KEY-NAME with optional MODS to the terminal's key encoder.
@@ -1948,47 +2092,55 @@ parity with `xterm-paste'."
 ;;; Drag and drop
 
 (defun ghostel--dnd-send-files (files)
-  "Paste FILES into the terminal as shell-quoted paths, followed by a space."
-  (ghostel-paste-string
-   (concat (mapconcat #'shell-quote-argument files " ") " ")))
+  "Send FILES, dropped on or pasted into the terminal, to its program.
+`ghostel--send-files-function' receives them when set.  Otherwise their
+shell-quoted names are pasted, followed by a space."
+  (if ghostel--send-files-function
+      (progn (ghostel--on-user-input)
+             (funcall ghostel--send-files-function files))
+    (ghostel-paste-string
+     (concat (mapconcat #'shell-quote-argument files " ") " "))))
 
 (defun ghostel--dnd-handle-file (uri action)
-  "Paste the local file named by URI into the terminal, shell-quoted.
+  "Send the local file named by URI with `ghostel--dnd-send-files'.
 Handles `dnd-protocol-alist' file drops on the ports that dispatch
 drops through `special-event-map' (X11, pgtk).  A non-local URI is
-ignored with a message; a drop into a dead terminal opens the file
-with ACTION instead."
+ignored with a message; a drop into a terminal with neither a live
+process nor `ghostel--send-files-function' opens the file with ACTION."
   (let* ((local (if (string-match-p "\\`file://[^/]" uri)
                     (dnd-get-local-file-uri uri)
                   uri))
          (file (and local (dnd-get-local-file-name local))))
     (cond ((null file)
            (message "ghostel: ignoring dropped %s (not a local file)" uri))
-          ((process-live-p ghostel--process)
+          ((or ghostel--send-files-function (process-live-p ghostel--process))
            (ghostel--dnd-send-files (list file)))
           (t (dnd-open-local-file local action))))
   'private)
 
 (defun ghostel--yank-media-data (mimetype data)
-  "Write clipboard DATA of MIMETYPE to a temp file and paste its path.
-The file is created in the temp directory of the host the shell runs on.
-The shell receives the shell-quoted path followed by a space."
-  (unless (process-live-p ghostel--process)
+  "Write clipboard DATA of MIMETYPE to a temp file and send it.
+`ghostel--send-files-function' gets a file on this machine.  Otherwise the
+file is created in the temp directory of the host the shell runs on, and
+the shell receives its shell-quoted path followed by a space."
+  (unless (or ghostel--send-files-function (process-live-p ghostel--process))
     (user-error "Terminal has no live process"))
   (let* ((ext (pcase (cadr (split-string (symbol-name mimetype) "/"))
                 ("svg+xml" "svg")
                 (subtype subtype)))
-         (coding-system-for-write 'binary)
-         (temp (make-temp-file
-                (expand-file-name "ghostel-clipboard-"
-                                  (temporary-file-directory))
-                nil (concat "." ext) data)))
+         (temp (let ((coding-system-for-write 'binary))
+                 (make-temp-file
+                  (expand-file-name "ghostel-clipboard-"
+                                    (if ghostel--send-files-function
+                                        temporary-file-directory
+                                      (temporary-file-directory)))
+                  nil (concat "." ext) data))))
     (ghostel--dnd-send-files
      (list (or (file-remote-p temp 'localname) temp)))))
 
 (defun ghostel--drop (event)
   "Handle a drag-and-drop EVENT into the terminal.
-File drops paste their shell-quoted paths, text drops paste as-is,
+File drops go through `ghostel--dnd-send-files', text drops paste as-is,
 into the terminal shown in the event's window."
   (interactive "e")
   ;; On macOS (NS port) the event structure is:
@@ -2072,14 +2224,16 @@ running program receives a live motion stream during the drag.")
 
 (defun ghostel--posn-cell (posn)
   "Return (COL . ROW) of POSN in the terminal grid of its window.
-Unlike `posn-col-row', honors buffer-local text scaling.  ROW is the
-viewport row of POSN's buffer line, 0 in scrollback; without a buffer
-position (mode line, header line, frame) it is Y divided by the line height."
+Unlike `posn-col-row', honors buffer-local text scaling and
+`display-line-numbers'.  ROW is the viewport row of POSN's buffer line,
+0 in scrollback; without a buffer position (mode line, header line,
+frame) it is Y divided by the line height."
   (let ((xy (posn-x-y posn))
         (win (posn-window posn))
         (pos (posn-point posn)))
     (with-selected-window (if (framep win) (frame-selected-window win) win)
-      (cons (/ (car xy) (default-font-width))
+      (cons (max 0 (/ (- (car xy) (line-number-display-width t))
+                      (default-font-width)))
             (if pos
                 (or (ghostel--viewport-row-at pos) 0)
               (/ (cdr xy) (default-line-height)))))))
@@ -2111,16 +2265,19 @@ position (mode line, header line, frame) it is Y divided by the line height."
 (defun ghostel--forward-scroll-event (event button)
   "Try to forward a scroll EVENT as mouse BUTTON to the terminal.
 Return non-nil if the terminal consumed the event.
-With `mwheel-coalesce-scroll-events' nil (`pixel-scroll-precision-mode',
-ultra-scroll) every trackpad tick is its own EVENT, so pixel deltas are
-accumulated and one press sent per full row of travel.
-A mouse-wheel notch is never fewer than one press."
-  (when (and event (ghostel--terminal-input-mode-p)
+Forwards in the terminal input modes, and in Emacs mode on the
+alternate screen, while the program tracks the mouse."
+  (when (and event
+             (or (ghostel--terminal-input-mode-p)
+                 (and (eq ghostel--input-mode 'emacs)
+                      (ghostel-alt-screen-p)))
              (ghostel--mouse-tracking-p ghostel--term))
     (let* ((posn (event-start event))
            (col-row (ghostel--posn-cell posn))
            (delta (cdr (nth 4 event)))
            (presses 1))
+      ;; Uncoalesced, every trackpad tick is its own event: accumulate
+      ;; pixels and send one press per full row of travel.
       (when (and delta (not mwheel-coalesce-scroll-events)
                  ;; X11 and pgtk report a mouse notch as several rows
                  ;; of pixels with no line count.
@@ -2534,33 +2691,39 @@ Accepts an optional unused WINDOW argument so it can serve as a
 
 ;;; Input mode switching commands
 
-(defun ghostel-semi-char-mode ()
-  "Switch to semi-char mode — the default terminal input mode.
-Most keys are sent to the terminal; keys in
-`ghostel-keymap-exceptions' pass through to Emacs."
-  (interactive)
-  (ghostel--ensure-ghostel-buffer)
+(defun ghostel--leave-input-mode (&optional discard)
+  "Leave the current input mode for semi-char mode; return non-nil if left.
+DISCARD non-nil leaves line mode without writing to or redrawing the
+terminal, dropping pending input."
   (setq ghostel--line-mode-paused nil)
   (unless (eq ghostel--input-mode 'semi-char)
     (pcase ghostel--input-mode
       ('copy  (ghostel--leave-readonly-state))
       ('emacs (ghostel--leave-readonly-state))
-      ('line  (ghostel--line-mode-teardown)))
+      ('line  (ghostel--line-mode-teardown discard)))
     (setq ghostel--char-mode-override-active nil)
     (setq ghostel--input-mode 'semi-char)
     (ghostel--sync-read-only)
     (use-local-map ghostel-semi-char-mode-map)
     (setq ghostel--mode-line-tag nil)
     (ghostel--mode-line-refresh)
-    (when ghostel--term
-      (deactivate-mark)  ; A region left active would grow with point.
-      ;; Snap the window to the live viewport so the user lands back at the
-      ;; prompt after exiting copy/emacs/line.  FORCE so a deliberate switch
-      ;; wins over any `ghostel-inhibit-anchor-functions' roaming veto.
-      (goto-char (point-max))
-      (ghostel--anchor-window nil t)
-      (setq ghostel--force-next-redraw t)
-      (ghostel--invalidate))))
+    t))
+
+(defun ghostel-semi-char-mode ()
+  "Switch to semi-char mode — the default terminal input mode.
+Most keys are sent to the terminal; keys in
+`ghostel-keymap-exceptions' pass through to Emacs."
+  (interactive)
+  (ghostel--ensure-ghostel-buffer)
+  (when (and (ghostel--leave-input-mode) ghostel--term)
+    (deactivate-mark)  ; A region left active would grow with point.
+    ;; Snap the window to the live viewport so the user lands back at the
+    ;; prompt after exiting copy/emacs/line.  FORCE so a deliberate switch
+    ;; wins over any `ghostel-inhibit-anchor-functions' roaming veto.
+    (goto-char (point-max))
+    (ghostel--anchor-window nil t)
+    (setq ghostel--force-next-redraw t)
+    (ghostel--invalidate)))
 
 (defun ghostel-char-mode ()
   "Switch to char mode — send all keys to the terminal.
@@ -2570,15 +2733,11 @@ Even keys listed in `ghostel-keymap-exceptions' (\\`C-c', \\`C-x',
 \\[ghostel-semi-char-mode]."
   (interactive)
   (ghostel--ensure-ghostel-buffer)
-  ;; Manual mode switch — see `ghostel-semi-char-mode' for why.
+  ;; A manual mode switch cancels an armed line-mode resume.
   (setq ghostel--line-mode-paused nil)
   (unless (eq ghostel--input-mode 'char)
-    (pcase ghostel--input-mode
-      ('copy  (ghostel--leave-readonly-state))
-      ('emacs (ghostel--leave-readonly-state))
-      ('line  (ghostel--line-mode-teardown)))
+    (ghostel--leave-input-mode)
     (setq ghostel--input-mode 'char)
-    (ghostel--sync-read-only)
     ;; Route char mode through `emulation-mode-map-alists' so it
     ;; overrides minor-mode keymaps (without this, a minor mode that
     ;; binds a prefix like \\`C-c' would steal those keys before
@@ -2649,7 +2808,7 @@ MODE is `copy' or `emacs'.  FREEZE non-nil pauses live terminal
 output (copy mode); nil keeps it streaming (Emacs mode).  LABEL is
 the `mode-line-process' tag.  STICKY non-nil enters with fast exit
 off, or toggles fast exit when already in a read-only mode."
-  ;; Manual mode switch — see `ghostel-semi-char-mode' for why.
+  ;; A manual mode switch cancels an armed line-mode resume.
   (setq ghostel--line-mode-paused nil)
   (let* ((from ghostel--input-mode)
          (readonly-p (memq from '(copy emacs))))
@@ -2884,21 +3043,26 @@ When `ghostel-readonly-fast-exit' is non-nil, also exits read-only mode."
 (defun ghostel--regex-prompt-end (pos)
   "Return position past the prompt prefix on POS's line, or nil.
 Matches `ghostel-prompt-regexp' anchored at BOL of POS's line.
-Returns nil when the regexp is nil or doesn't match."
+Returns nil when the regexp is nil or doesn't match, or when the line
+continues a soft-wrapped row."
   (when ghostel-prompt-regexp
     (save-excursion
       (goto-char pos)
       (let ((bol (line-beginning-position))
             (eol (line-end-position)))
         (goto-char bol)
-        (when (looking-at ghostel-prompt-regexp)
+        (when (and (or (bobp)
+                       (not (get-text-property (1- bol) 'ghostel-wrap)))
+                   (looking-at ghostel-prompt-regexp))
           (let ((end (match-end 0)))
             (and (<= end eol) end)))))))
 
 (defun ghostel--cursor-row-input-start ()
   "Return the input start after a detected prompt on the cursor row, or nil.
 The prompt ends at the rightmost OSC 133 `ghostel-prompt' char before the
-cursor; without one, `ghostel-prompt-regexp' is consulted."
+cursor; without one, `ghostel-prompt-regexp' is consulted.  The result
+never lies past the cursor: the regexp's trailing blanks can run over
+padding that precedes a right prompt or border."
   (when-let* ((cursor-pos ghostel--cursor-char-pos))
     (let ((row-start (save-excursion
                        (goto-char cursor-pos)
@@ -2909,7 +3073,8 @@ cursor; without one, `ghostel-prompt-regexp' is consulted."
         (setq pos (1- pos)))
       (if (> pos row-start)
           pos
-        (ghostel--regex-prompt-end cursor-pos)))))
+        (when-let* ((end (ghostel--regex-prompt-end cursor-pos)))
+          (min end cursor-pos))))))
 
 (defun ghostel-input-start-point ()
   "Return the buffer position where the current input begins.
@@ -3035,8 +3200,8 @@ available."
 ;; ghostty/src/termio/Exec.zig) so password input from sudo/ssh/gpg/etc is read
 ;; through `read-passwd' instead of streamed through Emacs's key handling (where
 ;; it would land in `view-lossage' and the recent-keys ring).  Falls back to a
-;; regex match on the cursor row for cases where the local tty's echo state
-;; can't be observed — remote ssh sessions, programs that don't toggle echo.
+;; regex match on the cursor row for remote shells, whose echo state the local
+;; tty can't show.
 
 (defvar-local ghostel--password-mode-p nil
   "Non-nil while a password prompt is currently active.
@@ -3085,6 +3250,13 @@ cancelled on the falling edge or before re-scheduling.  The timer
 body (`ghostel--confirm-and-prompt') re-runs the heuristic before calling
 `ghostel--prompt-password' so short-lived flips never reach the user.")
 
+(defvar-local ghostel--password-pid nil
+  "Process whose terminal is also read for password prompts, or nil.
+Set with `ghostel-set-password-pid'.")
+
+(defvar-local ghostel--password-tty nil
+  "Terminal `ghostel--password-pid' held when it was set, or nil.")
+
 (defvar-local ghostel--password-prompt-mb-buffer nil
   "Minibuffer buffer of our currently-open `read-passwd' prompt, or nil.
 Captured by a `minibuffer-with-setup-hook' wrapped around the
@@ -3122,21 +3294,54 @@ default."
 
 (defun ghostel--password-prompt-detected-p ()
   "Return non-nil if the foreground program looks like it's reading a password.
-Two arms:
+The value names the test that hit:
 
-  - Zig heuristic (`ghostel--pty-password-input-p'): the current
-    PTY is in canonical mode with echo off.  Catches local sudo, ssh's
-    own password prompt, gpg, etc.
+  - `regex': in a remote shell, the cursor row matches
+    `ghostel-password-prompt-regex'.
+  - `tty': the terminal of the process given to `ghostel-set-password-pid'
+    is in canonical mode with echo off.
+  - `zig': the buffer's own PTY is in that mode."
+  ;; A device name is reused once its PTY closes, so a dead terminal reads
+  ;; no tty, and the pid's tty counts only while the pid holds it.
+  (cond
+   ;; A remote shell's echo state isn't visible on the local pty.
+   ((ghostel--remote-shell-p)
+    (when (ghostel--password-regex-matches-cursor-row-p) 'regex))
+   ((and ghostel--password-tty
+         (or ghostel--pty-out-function (process-live-p ghostel--process))
+         (ghostel--tty-password-input-p ghostel--password-tty)
+         (equal ghostel--password-tty
+                (ghostel--process-tty ghostel--password-pid)))
+    'tty)
+   ((and (process-live-p ghostel--process)
+         (ghostel--pty-password-input-p ghostel--term))
+    'zig)))
 
-  - cursor-row regex (`ghostel-password-prompt-regex', defaulting to
-    `comint-password-prompt-regexp').  Used when `ghostel--remote-shell-p'
-    indicates a remote shell, where the remote pty's canonical+!echo state
-    isn't visible through a local pty probe.
+(defun ghostel--process-tty (pid)
+  "Return the terminal device of process PID on this machine, or nil."
+  (when-let* ((tty (alist-get 'ttname
+                              ;; A remote `default-directory' would ask its host.
+                              (let ((default-directory temporary-file-directory))
+                                (process-attributes pid)))))
+    ;; On GNU/Linux Emacs names the PTY /dev/pts/1 "/dev/pts1".
+    (replace-regexp-in-string "\\`/dev/pts\\([0-9]+\\)\\'" "/dev/pts/\\1"
+                              (expand-file-name tty "/dev/"))))
 
-Returns nil on miss, or a symbol naming the arm on hit (`zig' or`regex')."
-  (if (ghostel--remote-shell-p)
-      (when (ghostel--password-regex-matches-cursor-row-p) 'regex)
-    (when (ghostel--pty-password-input-p ghostel--term) 'zig)))
+(defun ghostel-set-password-pid (pid)
+  "Detect password prompts on the terminal of process PID too.
+Use it for a program behind a local relay or multiplexer, or in a bridged
+terminal, whose terminal is not the buffer's own PTY.  PID is a process on
+this machine, such as the shell of a multiplexer pane; nil reads only the
+buffer's own PTY again.  The password goes to the buffer's program, so PID
+must be on the terminal that program's input reaches.
+Prompts count only while PID holds the terminal it held at this call.
+Making the buffer a terminal again resets it.
+Return PID's terminal, or nil when it has none."
+  (setq ghostel--password-pid pid
+        ghostel--password-tty (and pid (ghostel--process-tty pid)))
+  (when ghostel--term
+    (ghostel--invalidate))
+  ghostel--password-tty)
 
 (defun ghostel--password-regex-matches-cursor-row-p ()
   "Return non-nil if the cursor row looks like a password prompt.
@@ -3407,6 +3612,19 @@ Only acts when `ghostel-enable-osc52' is non-nil."
         (when (fboundp 'gui-set-selection)
           (gui-set-selection 'CLIPBOARD text))))))
 
+(defvar ghostel-control-mode-function nil
+  "Function handling tmux control mode (`tmux -CC') in terminal output.
+Called in the terminal's buffer with EVENT and DATA: `enter' when the
+control-mode DCS opens, `data' with the next part of its body as a unibyte
+string, `exit' when it closes.  Parts split anywhere, also
+inside a line or a character.  While nil, the body is discarded.")
+
+(defun ghostel--control-mode (event &optional data)
+  "Pass control-mode EVENT and DATA from the native module on."
+  (when ghostel-control-mode-function
+    (funcall ghostel-control-mode-function (intern event)
+             (and data (encode-coding-string data 'utf-8-unix)))))
+
 (defun ghostel--defer (function &rest args)
   "Run FUNCTION with ARGS soon, using the current buffer when it fires."
   (let ((buffer (current-buffer)))
@@ -3435,8 +3653,18 @@ Declines after a manual rename; a nil or unchanged NEW-NAME is a no-op."
              (or (null ghostel--managed-buffer-name)
                  (equal (buffer-name) ghostel--managed-buffer-name))
              (not (equal new-name (buffer-name))))
-    (rename-buffer new-name t)
+    ;; Skip the rename when this buffer already is NEW-NAME<N>.
+    (unless (equal (buffer-name)
+                   (generate-new-buffer-name new-name (buffer-name)))
+      (rename-buffer new-name t))
     (setq ghostel--managed-buffer-name (buffer-name))))
+
+(defun ghostel-update-buffer-name ()
+  "Rename the buffer to what `ghostel-buffer-name-function' returns now.
+For a name function that reads more than the title and the directory."
+  (when ghostel-buffer-name-function
+    (ghostel--rename-managed
+     (funcall ghostel-buffer-name-function ghostel-title))))
 
 (defun ghostel--set-title (title)
   "Record TITLE from OSC 0/2 and update the buffer title.
@@ -3538,7 +3766,10 @@ HOST is ignored when `default-directory' is remote; its prefix is reused."
               (or ghostel-tramp-default-method tramp-default-method)
               host path))))
 
-(defun ghostel--local-host-p (host)
+(define-obsolete-function-alias 'ghostel--local-host-p
+  #'ghostel-local-host-p "0.64.0")
+
+(defun ghostel-local-host-p (host)
   "Return non-nil if HOST refers to the local machine.
 A trailing \".local\" (mDNS) suffix on HOST is ignored: the macOS
 kernel hostname drifts between NAME and NAME.local with network state,
@@ -3584,7 +3815,7 @@ URL does not match the local machine, construct a TRAMP path."
             ;; Only a local-host prefix disambiguates this from an RFC 3986
             ;; empty-port authority; a foreign host keeps its glued spelling.
             (if (and (string-match "\\`\\(.*\\)\\([a-z]:\\)\\'" host)
-                     (ghostel--local-host-p (match-string 1 host)))
+                     (ghostel-local-host-p (match-string 1 host)))
                 (setq raw (concat (match-string 2 host) raw)
                       filename (concat (match-string 2 host) filename)
                       host (match-string 1 host))
@@ -3597,7 +3828,7 @@ URL does not match the local machine, construct a TRAMP path."
                  (truncate-string-to-width dir 40)))
        (t (setq path dir)))
       (when filename
-        (if (ghostel--local-host-p host)
+        (if (ghostel-local-host-p host)
             ;; Emitters that don't escape `%' (nushell) send `%XX' literally.
             ;; When only the raw spelling names a directory, it is the real one.
             (setq path (if (and raw
@@ -3617,10 +3848,14 @@ URL does not match the local machine, construct a TRAMP path."
           (when (file-directory-p path)
             (setq default-directory (file-name-as-directory path)
                   list-buffers-directory default-directory))))
-      (when ghostel-buffer-name-function
-        (ghostel--rename-managed
-         (funcall ghostel-buffer-name-function ghostel-title)))
+      (ghostel-update-buffer-name)
       (ghostel--buffer-identification-update))))
+
+(defun ghostel-set-directory (dir)
+  "Make DIR the terminal's directory, as an OSC 7 report of its program does.
+DIR is a directory name, or a `file://' URL whose host says where it is.
+For a client that learns the directory by other means."
+  (ghostel--update-directory dir))
 
 
 ;;; Cursor style
@@ -3708,18 +3943,10 @@ Kept in Elisp so input modes and integrations can decide whether
 (defun ghostel--apply-palette (term)
   "Apply face-derived protocol defaults and palette colors to TERM."
   (when term
-    (let ((bg (ghostel--face-hex-color 'ghostel-default :background)))
-      (ghostel--set-default-colors
-       term (ghostel--face-hex-color 'ghostel-default :foreground) bg
-       (ghostel--hex-color-scheme bg)))
-    (when ghostel-color-palette
-      (let ((colors
-             (mapconcat
-              (lambda (face)
-                (ghostel--face-hex-color face :foreground))
-              ghostel-color-palette
-              "")))
-        (ghostel--set-palette term colors)))))
+    (let-alist (ghostel-theme-colors)
+      (ghostel--set-default-colors term .foreground .background .scheme)
+      (when (> (length .palette) 0)
+        (ghostel--set-palette term (mapconcat #'identity .palette ""))))))
 
 (defun ghostel--apply-bold-config (term)
   "Apply `ghostel-bold-color' to terminal handle TERM."
@@ -3769,7 +3996,10 @@ Non-nil means a focus-in event was delivered.  Only updated when
 `ghostel--focus-event' actually emits (mode 1004 enabled), so that
 enabling 1004 after a focus change still lets the next event fire.")
 
-(defun ghostel--buffer-focused-p (buf)
+(define-obsolete-function-alias 'ghostel--buffer-focused-p
+  #'ghostel-buffer-focused-p "0.64.0")
+
+(defun ghostel-buffer-focused-p (buf)
   "Return non-nil if BUF is the buffer being looked at.
 That is, BUF is shown in the selected window of a frame that has keyboard
 focus or whose focus Emacs cannot tell, as on a tty without focus reporting."
@@ -3798,7 +4028,7 @@ logical focus state transitions.  Further gates on terminal mode 1004."
     (when (buffer-live-p buf)
       (with-current-buffer buf
         (when (derived-mode-p 'ghostel-mode)
-          (let ((focused (and (ghostel--buffer-focused-p buf) t)))
+          (let ((focused (and (ghostel-buffer-focused-p buf) t)))
             (when (and (not (eq focused ghostel--focus-state))
                        (ghostel--focus-event ghostel--term focused))
               (setq ghostel--focus-state focused))
@@ -3816,13 +4046,7 @@ fed to the terminal immediately; rendering is scheduled separately by
 materialized buffer."
   (when (buffer-live-p (process-buffer process))
     (with-current-buffer (process-buffer process)
-      (when ghostel--term
-        ;; Native callbacks dispatched while parsing output (for example OSC 52;e)
-        ;; may select another buffer.  Keep the rest of the filter's buffer-local
-        ;; reads anchored to this ghostel buffer.
-        (save-current-buffer
-          (ghostel--write-vt ghostel--term output))
-                (ghostel--invalidate)))))
+      (ghostel-write-output output))))
 
 (defun ghostel--events-filter (pipe output)
   "Process native PTY events received from PIPE.
@@ -3878,7 +4102,7 @@ EVENT is the state-change description passed by Emacs."
         (remove-hook 'pre-redisplay-functions #'ghostel--fake-cursor-update t)
         (ghostel--fake-cursor-clear)
         (when (and ghostel-exit-functions (not (ghostel--terminal-frozen-p)))
-          (ghostel--commit-final-frame buf))
+          (ghostel--commit-frame buf))
         (ghostel--run-hook-safely 'ghostel-exit-functions buf event))
       (when (buffer-live-p buf)
         (with-current-buffer buf
@@ -3888,12 +4112,9 @@ EVENT is the state-change description passed by Emacs."
               (kill-buffer buf)
             ;; Written into the terminal, not the buffer: a redraw still
             ;; pending for the final output would otherwise overwrite it.
-            ;; DECSTR restores a readable charset and margins; leaving
-            ;; mode 2026 lets the renderer draw a frame the child never closed.
-            (when ghostel--term
-              (ghostel--write-vt ghostel--term
-                                 "\e[!p\e[?2026l\r\n[Process exited]\r\n")
-              (ghostel--invalidate))))))))
+            ;; DECSTR restores a readable charset and margins.
+            (ghostel-write-output (concat "\e[!p" ghostel--ended-reset
+                                          "\r\n[Process exited]\r\n"))))))))
 
 (defun ghostel--resolve-local-executable (program)
   "Return the absolute local executable path for PROGRAM.
@@ -3921,6 +4142,9 @@ bash readline init order).  The explicit flags layer on top of `sane':
   PTY line discipline.
 - `erase ^?': set VERASE explicitly because shells like fish check
   it at startup to decide whether the DEL byte means backspace.")
+
+(defconst ghostel--ghostty-version "1.4.0"
+  "Ghostty version reported in TERM_PROGRAM_VERSION and XTVERSION replies.")
 
 (defvar ghostel--terminfo-warned nil
   "Non-nil after a warning about missing bundled terminfo has been issued.
@@ -3985,7 +4209,8 @@ wrapper that would re-claim ghostty over ssh."
                     (list "TERM=xterm-ghostty"
                           (concat "TERMINFO=" tinfo)
                           "TERM_PROGRAM=ghostty"
-                          "TERM_PROGRAM_VERSION=1.3.2"
+                          (concat "TERM_PROGRAM_VERSION="
+                                  ghostel--ghostty-version)
                           "COLORTERM=truecolor"))
                    (t
                     (unless ghostel--terminfo-warned
@@ -4044,7 +4269,8 @@ verbatim.  `COLORTERM=truecolor' is exported unconditionally."
      "TERM=xterm-256color; "
      "if infocmp xterm-ghostty >/dev/null 2>&1; then "
      "TERM=xterm-ghostty; "
-     "TERM_PROGRAM=ghostty; TERM_PROGRAM_VERSION=1.3.2; "
+     "TERM_PROGRAM=ghostty; TERM_PROGRAM_VERSION="
+     ghostel--ghostty-version "; "
      "export TERM_PROGRAM TERM_PROGRAM_VERSION; "
      "fi; "
      "COLORTERM=truecolor; export TERM COLORTERM; "))
@@ -4169,50 +4395,53 @@ returned process owns the PTY and receives `ghostel--filter' and
     (process-put proc 'adjust-window-size-function #'ignore)
     proc))
 
+(defun ghostel--native-process-sentinel (process event)
+  "Handle native PROCESS exit, using its recorded status or EVENT."
+  (when-let* ((child (process-get process 'ghostel--native-child)))
+    (condition-case err
+        (ghostel--terminate-native-child child)
+      (error
+       (message "ghostel: Failed to terminate native child: %s"
+                (error-message-string err))))
+    (process-put process 'ghostel--native-child nil))
+  ;; The pipe closes normally regardless of the child's numeric exit status.
+  (ghostel--sentinel
+   process
+   (pcase (process-get process 'ghostel--exit-status)
+     ('nil event)
+     (0 "finished\n")
+     (code (format "exited abnormally with code %d\n" code)))))
+
 (defun ghostel--spawn-via-native (command)
   "Spawn COMMAND through the native PTY implementation.
-COMMAND is a list of argv strings.  Returns the event pipe process used
-as the Emacs-side handle for the native child process.  The native
-reader writes terminal events to the pipe, then waits for the child and
-writes a final exit status before closing it."
-  (let* ((pipe (make-pipe-process
-                :name "ghostel-native-process"
-                :buffer (current-buffer)
-                :filter #'ghostel--events-filter
-                :noquery t))
-         (pid (ghostel--spawn-native-process ghostel--term command pipe)))
-    (setq ghostel--pid pid)
-    (process-put pipe 'ghostel--native-pid pid)
-
-    (set-process-sentinel pipe
-                          (lambda (process event)
-                            ;; The pipe stands in for the native child process.
-                            ;; If Emacs deletes it before normal exit, make sure
-                            ;; the child is not left running.  After normal exit
-                            ;; the native thread has waited, so this is a no-op.
-                            (signal-process
-                             (process-get process 'ghostel--native-pid) 9)
-                            ;; The pipe closes normally whatever the child returned;
-                            ;; the native thread reports a signal as 128+N.
-                            (ghostel--sentinel
-                             process
-                             (pcase (process-get process 'ghostel--exit-status)
-                               ('nil event)
-                               (0 "finished\n")
-                               (code (format "exited abnormally with code %d\n" code))))))
+COMMAND is an argv list.  Return the event pipe process, which retains
+the child handle even after the terminal buffer is killed."
+  (let ((pipe (make-pipe-process
+               :name "ghostel-native-process"
+               :buffer (current-buffer)
+               :coding 'utf-8-unix
+               :filter #'ghostel--events-filter
+               :noquery t))
+        child)
+    (unwind-protect
+        (setq child (ghostel--spawn-native-process ghostel--term command pipe))
+      (unless child (delete-process pipe)))
+    (process-put pipe 'ghostel--native-child child)
+    (setq ghostel--pid (ghostel--native-child-pid child))
+    (set-process-sentinel pipe #'ghostel--native-process-sentinel)
     (add-hook 'kill-buffer-hook #'ghostel--kill-native-process-hook nil t)
     pipe))
 
 (defun ghostel--kill-native-processes-on-exit ()
   "Force native children to exit before Emacs disables process sentinels."
   (dolist (process (process-list))
-    (when-let* ((pid (process-get process 'ghostel--native-pid)))
-      (ignore-errors (signal-process pid 9)))))
+    (when-let* ((child (process-get process 'ghostel--native-child)))
+      (ignore-errors (ghostel--terminate-native-child child)))))
 
 (add-hook 'kill-emacs-hook #'ghostel--kill-native-processes-on-exit)
 
 (defun ghostel--kill-native-process-hook ()
-  "Detach the native event pipe and request child termination.
+  "Detach the native event pipe and stop the PTY reader.
 Run from `kill-buffer-hook' in native PTY buffers."
   ;; Do not let `kill-buffer' delete the pipe early.  Keep the
   ;; pipe alive until the native thread reports that the child
@@ -4567,7 +4796,8 @@ nil.  Call only with the pad cleared - see `ghostel--balance-top-pad'."
 In graphical frames, use Emacs's pixel layout for exact bottom alignment.
 In text frames, use line-count geometry with no vscroll.
 Do nothing unless WINDOW displays a live Ghostel terminal.
-A `ghostel-inhibit-anchor-functions' hook can veto anchoring a window.
+A `ghostel-inhibit-anchor-functions' hook can veto anchoring a window,
+or only its point snap.
 
 The live cursor is never scrolled out of view: when bottom-aligning
 `point-max' would push the cursor's line above `window-start' (a shrunken
@@ -4587,12 +4817,15 @@ line mode keeps the user's point."
                  (and (derived-mode-p 'ghostel-mode)
                       (ghostel--terminal-live-p)
                       (or force following
-                          (ghostel--window-follows-p window))
-                      ;; Per-window veto: a consumer (e.g. evil-ghostel) can
-                      ;; keep point roaming off the live cursor while the
-                      ;; buffer stays in a follow-capable input mode.
-                      (not (run-hook-with-args-until-success
-                            'ghostel-inhibit-anchor-functions window force))))))
+                          (ghostel--window-follows-p window)))))
+              ;; Per-window veto: a consumer (e.g. evil-ghostel) can
+              ;; keep point roaming off the live cursor while the
+              ;; buffer stays in a follow-capable input mode.
+              ;; Boxed in a list so that a nil result passes `when-let*'.
+              (veto (list (with-current-buffer buffer
+                            (run-hook-with-args-until-success
+                             'ghostel-inhibit-anchor-functions window force))))
+              ((memq (car veto) '(nil keep-point))))
     (with-selected-window window
       (with-current-buffer buffer
         (let* ((target (point-max))
@@ -4610,8 +4843,12 @@ line mode keeps the user's point."
                                 (ghostel--balance-top-pad window target))
                            (save-excursion
                              (goto-char target)
-                             (forward-line
-                              (- (if (bolp) 0 1) (floor (window-screen-lines))))
+                             (let ((lines (- (if (bolp) 0 1)
+                                             (floor (window-screen-lines)))))
+                               ;; Wrapped line-mode input spans several screen lines.
+                               (if (eq ghostel--input-mode 'line)
+                                   (vertical-motion lines)
+                                 (forward-line lines)))
                              (list (point) 0))))
                (start (if (and cursor-bol (< cursor-bol (car anchor)))
                           cursor-bol
@@ -4624,12 +4861,13 @@ line mode keeps the user's point."
                           (nth 1 anchor))))
           (set-window-start window start)
           (ghostel--set-window-vscroll window vscroll t t)
-          (set-window-point window (if (eq ghostel--input-mode 'line)
-                                       orig
-                                     (or cursor target))))))))
+          (unless (car veto)
+            (set-window-point window (if (eq ghostel--input-mode 'line)
+                                         orig
+                                       (or cursor target)))))))))
 
-(defun ghostel--commit-final-frame (buffer)
-  "Render BUFFER's terminal grid now that its process has exited.
+(defun ghostel--commit-frame (buffer)
+  "Render BUFFER's terminal grid now, committing any pending resize.
 `ghostel--redraw-now' declines without a render window, in copy mode,
 and when a redraw-inhibit hook asks; the grid is then rendered directly."
   (ghostel--redraw-now buffer t)
@@ -4719,6 +4957,15 @@ them during synchronized output or when BUFFER has no render window."
                       (ghostel--write-pty ghostel--term input)
                       (message
                        "ghostel: line-mode prompt lost; input forwarded raw"))))
+                ;; Restored input can extend below the window.
+                (when line-restored
+                  (dolist (win anchored)
+                    (unless (pos-visible-in-window-p
+                             (save-excursion (goto-char (point-max))
+                                             (vertical-motion 0 win)
+                                             (point))
+                             win)
+                      (ghostel--anchor-window win nil t))))
                 (when rendered (ghostel--deactivate-repainted-region))
                 (ghostel--schedule-link-detection))
               ;; Resume line mode if alt-screen just turned off, and update the
@@ -4742,61 +4989,57 @@ Requires the buffer to be visible in a window; has no effect otherwise."
 ;;; Window resize
 
 (defun ghostel--cell-pixel-scale ()
-  "Return the active cell pixel-size scaling factor as a positive number.
-May be a float - callers are expected to round when converting to a
-pixel count."
+  "Return one positive integer multiplier for reporting and image rendering.
+Use the configured override, or automatic frame detection."
   (cond
-   ((numberp ghostel-cell-pixel-scale)
-    (max 1 ghostel-cell-pixel-scale))
-   (t (or (ghostel--detect-cell-pixel-scale) 1))))
+   ((eq ghostel-cell-pixel-scale 'auto)
+    (or (ghostel--detect-cell-pixel-scale) 1))
+   ((and (integerp ghostel-cell-pixel-scale) (> ghostel-cell-pixel-scale 0))
+    ghostel-cell-pixel-scale)
+   (t (user-error "Option ghostel-cell-pixel-scale must be auto or a positive integer (got %S)"
+                  ghostel-cell-pixel-scale))))
 
 (defun ghostel--detect-cell-pixel-scale ()
-  "Compute cell pixel-size scale from display DPI, or nil if unknown.
-Returns a positive number: ratio of the display's DPI to the 96 DPI
-reference, kept as a float so non-integer scales (1.5x displays) flow
-through correctly.  Returns nil when the display's physical size isn't
-reported (some multi-monitor setups), letting the caller fall back."
+  "Return the graphical frame's backing scale rounded up, or nil on a TTY.
+The resulting positive integer is used for both reporting and rendering."
   (when (display-graphic-p)
-    ;; Pass the selected frame so multi-monitor setups resolve to the
-    ;; display actually showing the ghostel buffer rather than the
-    ;; primary display.
-    (let* ((frame (selected-frame))
-           (mm-w (display-mm-width frame))
-           (px-w (display-pixel-width frame))
-           (mm-per-inch 25.4)
-           (reference-dpi 96.0))
-      (when (and (numberp mm-w) (> mm-w 0)
-                 (numberp px-w) (> px-w 0))
-        (let ((dpi (/ (* px-w mm-per-inch) mm-w)))
-          (max 1.0 (/ dpi reference-dpi)))))))
-
-(defun ghostel--reported-cell-width ()
-  "Return cell width to report to libghostty, in physical pixels."
-  (round (* (default-font-width) (ghostel--cell-pixel-scale))))
+    (max 1 (ceiling (frame-scale-factor (selected-frame))))))
 
 (defun ghostel--cell-height ()
   "Return the terminal cell height in logical pixels.
 The buffer's default font height plus its `line-spacing' in pixels.
 Redisplay scales a float `line-spacing' by the frame's char height, not
-by the buffer's font height."
-  (+ (default-font-height)
-     (cond ((not (display-graphic-p)) 0)
-           ((integerp line-spacing) (max 0 line-spacing))
-           ((floatp line-spacing)
-            (max 0 (round (* line-spacing (frame-char-height)))))
-           (t 0))))
+by the buffer's font height, and truncates the result."
+  (+ (default-font-height) (ghostel--line-spacing-pixels)))
 
-(defun ghostel--reported-cell-height ()
-  "Return cell height to report to libghostty, in physical pixels."
-  (round (* (ghostel--cell-height) (ghostel--cell-pixel-scale))))
+(defun ghostel--line-spacing-pixels ()
+  "Return the buffer's nonnegative extra row spacing in logical pixels."
+  (cond ((not (display-graphic-p)) 0)
+        ((integerp line-spacing) (max 0 line-spacing))
+        ((floatp line-spacing)
+         (max 0 (truncate (* line-spacing (frame-char-height)))))
+        (t 0)))
 
 (defun ghostel--set-size-with-cell-dims (term rows cols)
-  "Resize TERM to ROWS×COLS, including the reported cell pixel dimensions.
-Convenience wrapper to keep the resize sites consistent.  Resolves the cell
-dimensions from the current buffer, so call it with TERM's buffer current."
-  (ghostel--set-size term rows cols
-                     (ghostel--reported-cell-width)
-                     (ghostel--reported-cell-height)))
+  "Resize TERM to ROWS×COLS with the render window's cell dimensions.
+Native code derives reported pixels and raster density from these metrics."
+  (let* ((buffer (current-buffer))
+         (window (or (ghostel--get-render-window buffer) (selected-window))))
+    (with-selected-window window
+      (with-current-buffer buffer
+        (ghostel--set-size term rows cols (default-font-width)
+                           (ghostel--cell-height) (ghostel--cell-pixel-scale)))))
+  (setq ghostel--given-size (cons cols rows)))
+
+(define-obsolete-function-alias 'ghostel--desired-size
+  #'ghostel-window-size "0.64.0")
+
+(defun ghostel-window-size ()
+  "Return (COLS . ROWS) fitting the windows showing this buffer, nil if none."
+  (when-let* ((windows (ghostel--windows (current-buffer) t)))
+    (funcall (or (default-value 'window-adjust-process-window-size-function)
+                 #'window-adjust-process-window-size-smallest)
+             ghostel--process windows)))
 
 (defun ghostel--adjust-size (window &optional force)
   "Resize the terminal to match WINDOW's buffer dimensions.
@@ -4808,14 +5051,12 @@ path even when the row/column count is unchanged."
   ;; with an arbitrary buffer current, so the terminal state must be
   ;; resolved from WINDOW's buffer.
   (with-current-buffer (window-buffer window)
-    (when (and ghostel--term ghostel--process (ghostel--terminal-live-p))
+    (when (and ghostel--term (or ghostel--process ghostel--resize-function)
+               (ghostel--terminal-live-p))
       (when (ghostel--window-anchored-p
              window (window-old-body-pixel-height window))
         (ghostel--anchor-window window))
-      (when-let* ((adjust-fn (or (default-value 'window-adjust-process-window-size-function)
-                                 #'window-adjust-process-window-size-smallest))
-                  (windows (ghostel--windows (current-buffer) t))
-                  (size (funcall adjust-fn ghostel--process windows))
+      (when-let* ((size (ghostel-window-size))
                   (width (car size))
                   (height (cdr size)))
         (let* ((same-size-p (and (eql height ghostel--term-rows)
@@ -4829,11 +5070,30 @@ path even when the row/column count is unchanged."
                                            (eql width ghostel--term-cols)
                                            (not (ghostel--alt-screen-p ghostel--term)))))
           (when (or force (and (not same-size-p) (not minibuffer-excepted-p)))
-            (ghostel--set-size-with-cell-dims ghostel--term (max 1 height) (max 1 width))
-            (setq ghostel--force-next-redraw t)
-            ;; Redraw synchronously so the buffer is updated before
-            ;; Emacs displays the stale content at the new window size.
-            (ghostel--redraw-now (current-buffer))))))))
+            (if ghostel--resize-function
+                (funcall ghostel--resize-function
+                         (cons (max 1 width) (max 1 height)))
+              (ghostel--set-size-with-cell-dims ghostel--term (max 1 height) (max 1 width))
+              (setq ghostel--force-next-redraw t)
+              ;; Redraw synchronously so the buffer is updated before
+              ;; Emacs displays the stale content at the new window size.
+              (ghostel--redraw-now (current-buffer)))))))))
+
+(defun ghostel-fit-window (window)
+  "Size the terminal that WINDOW shows to the windows showing it.
+The size is applied, or passed to a bridged terminal's RESIZE function,
+also when it is the terminal's size already.  Copy mode keeps the size."
+  (ghostel--adjust-size window t))
+
+(defun ghostel--adjust-displayed-sizes (_frame)
+  "Refit every displayed terminal whose windows no longer match its grid."
+  (dolist (buffer (ghostel-buffer-list))
+    (with-current-buffer buffer
+      (when-let* ((size (and (or ghostel--process ghostel--resize-function)
+                             (ghostel-window-size))))
+        (unless (and (eql (cdr size) ghostel--term-rows)
+                     (eql (car size) ghostel--term-cols))
+          (ghostel--adjust-size (car (ghostel--windows buffer t))))))))
 
 (defun ghostel--around-font-scale (fn args &optional buffer)
   "Resize and re-anchor Ghostel windows around font scaling by FN with ARGS.
@@ -4880,9 +5140,11 @@ On a GUI frame, leave the value alone: it is either t (mode-init default;
 composition stays on) or a string from a prior TTY display (string never
 matches a GUI's nil `tty-type', so composition still stays on for the GUI
 and the TTY display that needs it off keeps working in parallel)."
-  (when (windowp window)
-    (when-let* ((tt (tty-type (window-frame window))))
-      (unless (equal auto-composition-mode tt)
+  (when-let* (((windowp window))
+              (tt (tty-type (window-frame window))))
+    (with-current-buffer (window-buffer window)
+      (when (and (derived-mode-p 'ghostel-mode)
+                 (not (equal auto-composition-mode tt)))
         (setq-local auto-composition-mode tt)))))
 
 (defun ghostel--tty-esc (map)
@@ -4951,9 +5213,12 @@ e.g. a later \"emacsclient -t\" session."
     (ghostel--redraw-now (current-buffer))))
 
 (defun ghostel--window-buffer-change (window)
-  "Anchor WINDOW when its buffer is displayed."
+  "Anchor WINDOW when its buffer is displayed.
+Before Emacs 31 the hook runs in whatever buffer is current; from Emacs 31
+it runs in its own buffer, also for the buffer WINDOW lost."
   (when (and (window-live-p window)
-             (eq (window-buffer window) (current-buffer)))
+             (or (< emacs-major-version 31)
+                 (eq (window-buffer window) (current-buffer))))
     (ghostel--anchor-window window)))
 
 (defun ghostel--minibuffer-exit ()
@@ -5084,7 +5349,7 @@ may change freely (`ghostel-compile' finalize relies on this)."
                         ("^file://"  . ghostel--dnd-handle-file)
                         ("^file:"    . ghostel--dnd-handle-file))
                       dnd-protocol-alist))
-  ;; `yank-media' pastes a clipboard image or PDF as a temp-file path.
+  ;; `yank-media' sends a clipboard image or PDF as a temp file.
   (when (fboundp 'yank-media-handler)   ; Emacs 29+
     (yank-media-handler '("image/.*" application/pdf)
                         #'ghostel--yank-media-data))
@@ -5115,6 +5380,7 @@ may change freely (`ghostel-compile' finalize relies on this)."
   (add-function :after after-focus-change-function #'ghostel--focus-change)
   (add-hook 'window-selection-change-functions #'ghostel--focus-change)
   (add-hook 'window-buffer-change-functions #'ghostel--focus-change)
+  (add-hook 'window-buffer-change-functions #'ghostel--adjust-displayed-sizes)
   (add-hook 'window-buffer-change-functions #'ghostel--window-buffer-change nil t)
   (add-hook 'window-buffer-change-functions #'ghostel--sync-tty-composition nil t)
   (add-hook 'window-buffer-change-functions #'ghostel--tty-esc-window-change nil t)
@@ -5188,7 +5454,10 @@ depend on connection state and would make the key unstable."
       (file-name-as-directory root)
     (abbreviate-file-name (file-name-as-directory (expand-file-name root)))))
 
-(defun ghostel--next-instance (context)
+(define-obsolete-function-alias 'ghostel--next-instance
+  #'ghostel-next-instance "0.64.0")
+
+(defun ghostel-next-instance (context)
   "Return 1 + the highest slot instance in use for CONTEXT.
 CONTEXT is an identity alist without its `instance' pair."
   (let ((max 0))
@@ -5200,7 +5469,10 @@ CONTEXT is an identity alist without its `instance' pair."
           (setq max (max max (or (alist-get 'instance id) 0))))))
     (1+ max)))
 
-(defun ghostel--find-buffer-by-identity (identity &optional predicate)
+(define-obsolete-function-alias 'ghostel--find-buffer-by-identity
+  #'ghostel-find-buffer-by-identity "0.64.0")
+
+(defun ghostel-find-buffer-by-identity (identity &optional predicate)
   "Return the first live ghostel buffer whose identity equals IDENTITY, or nil.
 Only `ghostel-mode' buffers are considered: the permanent-local
 identity outlives a major-mode change, but the slot claim must not.
@@ -5218,7 +5490,7 @@ so several buffers sharing IDENTITY cannot shadow one the caller wants."
 
 ;;; Entry point
 
-(defun ghostel--init-buffer (buffer &optional rows cols)
+(defun ghostel--init-buffer (buffer &optional rows cols bridged)
   "Initialize BUFFER as a ghostel terminal.
 This is the invariant boundary between an Emacs buffer and its native
 terminal handle: BUFFER is made empty, renderer-coupled buffer-local
@@ -5241,7 +5513,8 @@ startup SIGWINCH that some TUI apps (Claude Code's /tui fullscreen)
 handle imperfectly (issue #192).
 
 This function does not start a process; callers decide what program to
-spawn after initialization."
+spawn after initialization.  With BRIDGED non-nil none will be, and
+`default-directory' need not exist."
   (unless (buffer-live-p buffer)
     (user-error "Cannot initialize dead buffer as ghostel terminal"))
   (unless (eq (null rows) (null cols))
@@ -5249,7 +5522,8 @@ spawn after initialization."
   (with-current-buffer buffer
     ;; A local child's chdir failure would only surface as an immediate
     ;; exit; TRAMP reports remote ones itself.
-    (unless (or (file-remote-p default-directory)
+    (unless (or bridged
+                (file-remote-p default-directory)
                 (file-directory-p default-directory))
       (user-error "Ghostel: directory %s does not exist" default-directory))
     (when (process-live-p ghostel--process)
@@ -5262,21 +5536,23 @@ spawn after initialization."
     (when ghostel--plain-link-detection-timer
       (cancel-timer ghostel--plain-link-detection-timer))
     (ghostel--clear-plain-link-detection-bounds)
-    (let ((inhibit-read-only t))
-      (erase-buffer))
-    ;; A reused buffer may still be in line mode; restore the barrier.
-    (setq ghostel--input-mode 'semi-char)
-    (ghostel--sync-read-only)
     (ghostel-status--clear "")
     (setq ghostel--term nil
           ghostel--term-rows nil
           ghostel--term-cols nil
           ghostel--process nil
+          ghostel--pty-out-function nil
+          ghostel--resize-function nil
+          ghostel--send-files-function nil
+          ghostel--password-pid nil
+          ghostel--password-tty nil
           ghostel--pid nil
           ghostel--last-directory nil
           ghostel-title nil
           ghostel--osc-title nil
           ghostel--command-running nil
+          ghostel--prompt-positions nil
+          ghostel--given-size nil
           ghostel--last-foreground nil
           ghostel--shell-comm nil
           ghostel--shell-pgid-cache nil
@@ -5288,7 +5564,14 @@ spawn after initialization."
           ghostel--repair-pending nil
           ghostel--cursor-pos nil
           ghostel--cursor-char-pos nil
-          ghostel--repainted-region nil)
+          ghostel--repainted-region nil
+          ghostel--pending-initial-line-mode nil)
+    ;; A reused buffer may be in another input mode.  Leave it before
+    ;; erasing, so that mode's change hooks don't see the erase.
+    (ghostel--leave-input-mode t)
+    (let ((inhibit-read-only t))
+      (erase-buffer))
+    (ghostel--sync-read-only)
     (ghostel--top-pad-set 0)
     ;; Reused buffers hold the previous session's title; drop it from
     ;; the mode line along with the buffer-local reset above.
@@ -5312,7 +5595,9 @@ spawn after initialization."
                                   (ghostel--daemon-dummy-frame-p (window-frame w)))
                               ghostel-kitty-graphics-storage-limit
                             0)
-                          (ghostel--kitty-mediums-bits)))
+                          (ghostel--kitty-mediums-bits)
+                          (and (equal ghostel-term "xterm-ghostty")
+                               (concat "ghostty " ghostel--ghostty-version))))
       ;; Seed libghostty's cell dimensions before the process starts —
       ;; otherwise kitty graphics placements arriving in the very first
       ;; output (e.g. timg's transmit-and-place) compute grid_rows=0
@@ -5323,12 +5608,12 @@ spawn after initialization."
       (ghostel--apply-bold-config ghostel--term))
     buffer))
 
-(defun ghostel--create (name &optional display-action rows cols)
+(defun ghostel--create (name &optional display-action rows cols bridged)
   "Create a fresh ghostel buffer NAME and initialize its terminal.
 DISPLAY-ACTION, when non-nil, is passed to `pop-to-buffer' before
 terminal creation so size detection observes the window that will
-display the terminal.  Optional ROWS and COLS are passed through to
-`ghostel--init-buffer'.  If initialization is interrupted by an error
+display the terminal.  Optional ROWS, COLS and BRIDGED are passed
+through to `ghostel--init-buffer'.  If initialization is interrupted by an error
 or quit, the partially created buffer is killed before re-signaling."
   (let ((buffer (generate-new-buffer name)))
     (condition-case err
@@ -5339,7 +5624,7 @@ or quit, the partially created buffer is killed before re-signaling."
             (ghostel-mode))
           (when display-action
             (pop-to-buffer buffer display-action))
-          (ghostel--init-buffer buffer rows cols)
+          (ghostel--init-buffer buffer rows cols bridged)
           buffer)
       ((error quit)
        (when (buffer-live-p buffer)
@@ -5363,14 +5648,14 @@ other non-nil value creates the next free instance.  Returns the
 buffer."
   (let* ((fresh (and arg (not (numberp arg))))
          (instance (cond ((numberp arg) arg)
-                         (fresh (ghostel--next-instance context))
+                         (fresh (ghostel-next-instance context))
                          (t 1)))
          (identity (append context `((instance . ,instance))))
          (buf-name (if (> instance 1) (format "%s<%d>" name instance) name))
          (display-action (append display-buffer--same-window-action
                                  '((category . comint))))
          (existing (and (not fresh)
-                        (ghostel--find-buffer-by-identity identity))))
+                        (ghostel-find-buffer-by-identity identity))))
     (if existing
         (progn
           (unless (buffer-local-value 'ghostel--term existing)
@@ -5463,7 +5748,7 @@ To run a specific program instead of a shell, see `ghostel-exec'."
          (buf-name name))
     (unless identity
       (let* ((context `((kind . term) (name . ,name)))
-             (instance (ghostel--next-instance context)))
+             (instance (ghostel-next-instance context)))
         (setq identity `(,@context (instance . ,instance)))
         ;; Keep `ghostel--start's NAME<N> = instance N convention, so the
         ;; name suffix and the slot number cannot drift apart after a
@@ -5544,21 +5829,32 @@ the first or last entry depending on DIRECTION."
                   "No ghostel buffers"
                   "Only one ghostel buffer"))
 
+(defvar-local ghostel-annotation-function nil
+  "Function adding text to this buffer's completion annotation.
+It is called in the buffer without arguments and returns a string or nil,
+which `ghostel-annotate-buffer' shows before the terminal title.")
+
 (defun ghostel-annotate-buffer (name)
   "Return a completion annotation for the ghostel buffer named NAME, or nil.
-The program status as in the buffer's mode line, then the terminal
-title capped at `ghostel-annotation-title-width' columns."
+The program status as in the buffer's mode line, the text of
+`ghostel-annotation-function', then the terminal title capped at
+`ghostel-annotation-title-width' columns."
   (when-let* ((buffer (get-buffer name)))
-    (let ((status (with-current-buffer buffer (ghostel-status--text)))
-          (title (buffer-local-value 'ghostel-title buffer)))
-      (when (or status title)
-        ;; The label quotes percents for the mode line.
-        (concat (and status (string-replace "%%" "%" status))
-                (when title
-                  (concat "  " (if ghostel-annotation-title-width
-                                   (truncate-string-to-width
-                                    title ghostel-annotation-title-width nil nil t)
-                                 title))))))))
+    (with-current-buffer buffer
+      (let ((status (ghostel-status-label ghostel-program-status))
+            (extra (and ghostel-annotation-function
+                        (condition-case-unless-debug nil
+                            (funcall ghostel-annotation-function)
+                          (error nil))))
+            (title ghostel-title))
+        (when (or status extra title)
+          (concat status
+                  (and extra (concat "  " extra))
+                  (when title
+                    (concat "  " (if ghostel-annotation-title-width
+                                     (truncate-string-to-width
+                                      title ghostel-annotation-title-width nil nil t)
+                                   title)))))))))
 
 (defun ghostel--read-buffer (prompt bufs)
   "Prompt with PROMPT for one of BUFS via `read-buffer'.

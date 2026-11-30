@@ -501,6 +501,17 @@ it still snaps point to the cursor."
       (set-window-buffer (selected-window) previous-buffer)
       (kill-buffer buf))))
 
+(ert-deftest evil-ghostel-test-remaps-active-after-reenable ()
+  "Turning the mode off and on in normal state restores the remaps at once."
+  (evil-ghostel-test--with-evil-buffer
+   (evil-normal-state)
+   (evil-ghostel-mode -1)
+   ;; Any command while the mode is off rebuilds evil's keymap cache.
+   (evil-normalize-keymaps)
+   (should (eq 'evil-delete-char (key-binding "x")))
+   (evil-ghostel-mode 1)
+   (should (eq 'evil-ghostel-delete-char (key-binding "x")))))
+
 (ert-deftest evil-ghostel-test-anchor-inhibit-predicate ()
   "`evil-ghostel--anchor-inhibit' vetoes only when roaming off the cursor.
 Fires only where evil-ghostel drives PTY input (`evil-ghostel--prompt-active-p':
@@ -516,9 +527,14 @@ insert state.  Inert (never vetoes) when not active, e.g. in alt-screen."
      (cl-letf (((symbol-function 'ghostel--alt-screen-p)
                 (lambda (&rest _) nil)))
        (let ((evil-state 'normal))
-         ;; Normal state, point off the cursor: veto, unless FORCE.
+         ;; Normal state, point above the cursor's row: veto, unless FORCE.
          (goto-char off)
-         (should (evil-ghostel--anchor-inhibit nil nil))
+         (should (eq t (evil-ghostel--anchor-inhibit nil nil)))
+         (should-not (evil-ghostel--anchor-inhibit nil t))
+         ;; Off the cursor on its row: only point is kept.
+         (goto-char ghostel--cursor-char-pos)
+         (forward-line 0)
+         (should (eq 'keep-point (evil-ghostel--anchor-inhibit nil nil)))
          (should-not (evil-ghostel--anchor-inhibit nil t))
          ;; Point back on the live cursor: no veto.
          (goto-char ghostel--cursor-char-pos)
@@ -794,6 +810,51 @@ column on the row where the cursor lands."
                                   (should (= 0 (current-column)))
                                   (should (/= (point) ghostel--cursor-char-pos))))
 
+(ert-deftest evil-ghostel-test-redraw-keeps-row-offset-below-cursor ()
+  "Output that grows scrollback carries a point below the cursor's row along.
+Point keeps its row offset from the cursor and its column."
+  (evil-ghostel-test--with-buffer 6 40
+      "out-a\r\n> in\r\nstatus-1\r\nstatus-2\e[2A\r\e[4C"
+    (evil-normal-state)
+    (goto-char ghostel--cursor-char-pos)
+    (forward-line 2)
+    (move-to-column 3)
+    ;; Repaint from the input row down, four more output rows first.
+    (ghostel--write-vt term (concat "\r\e[Jout-b\r\nout-c\r\nout-d\r\nout-e\r\n"
+                                    "> in\r\nstatus-1\r\nstatus-2\e[2A\r\e[4C"))
+    (let ((inhibit-read-only t)
+          (inhibit-modification-hooks t))
+      (ghostel--redraw term nil))
+    (should (> (count-lines (point-min) (point-max)) 6))
+    (should (= 2 (count-lines (evil-ghostel--cursor-bol)
+                              (line-beginning-position))))
+    (should (looking-at-p "tus-2"))))
+
+(ert-deftest evil-ghostel-test-redraw-clamps-row-offset-to-last-row ()
+  "A row offset reaching past the grid leaves point on the last row."
+  (evil-ghostel-test--with-buffer 6 40
+      "out-a\r\n> in\r\nstatus-1\r\nstatus-2\e[2A\r\e[4C"
+    (evil-normal-state)
+    (goto-char ghostel--cursor-char-pos)
+    (forward-line 2)
+    ;; The program exits and the prompt lands on the bottom row.
+    (ghostel--write-vt term "\r\e[Jx1\r\nx2\r\nx3\r\nx4\r\nx5\r\nx6\r\n$ ")
+    (let ((inhibit-read-only t)
+          (inhibit-modification-hooks t))
+      (ghostel--redraw term nil))
+    (should (= (line-beginning-position) (evil-ghostel--cursor-bol)))))
+
+(ert-deftest evil-ghostel-test-anchor-inhibit-runs-after-other-vetoes ()
+  "A full veto registered before or after the mode outranks `keep-point'."
+  (with-temp-buffer
+    (ghostel-mode)
+    (add-hook 'ghostel-inhibit-anchor-functions #'always nil t)
+    (evil-local-mode 1)
+    (evil-ghostel-mode 1)
+    (add-hook 'ghostel-inhibit-anchor-functions #'identity nil t)
+    (should (equal '(identity always evil-ghostel--anchor-inhibit)
+                   (remq t ghostel-inhibit-anchor-functions)))))
+
 (ert-deftest evil-ghostel-test-redraw-keeps-roamed-point-in-scrollback ()
   "Output that grows scrollback leaves a roamed normal-state point on its text
 \(issue #454)."
@@ -868,6 +929,110 @@ terminal cursor to point's buffer position."
                   (lambda (&rest _) (setq sync-called t))))
          (evil-ghostel-append))
        (should sync-called)))))
+
+(ert-deftest evil-ghostel-test-insert-in-prompt-lands-at-input-start ()
+  "`i' / `a' with point inside the prompt land at the input start."
+  (dolist (cmd '(evil-ghostel-insert evil-ghostel-append))
+    (evil-ghostel-test--with-evil-buffer
+     (setq-local ghostel--term t)
+     (insert "old output\n> ")
+     (let (sent)
+       (cl-letf (((symbol-function 'ghostel--alt-screen-p) (lambda (&rest _) nil))
+                 ((symbol-function 'ghostel--send-encoded)
+                  (lambda (key &rest _) (push key sent)))
+                 ((symbol-function 'evil-ghostel--sync-render) #'ignore)
+                 (ghostel--cursor-pos '(2 . 1))
+                 (ghostel--cursor-char-pos 14))
+         (evil-normal-state)
+         (goto-char 12)
+         (funcall cmd)
+         (should (eq evil-state 'insert))
+         (should (= (point) 14))
+         (should-not sent))))))
+
+(ert-deftest evil-ghostel-test-goto-input-position-stops-at-input-start ()
+  "A leftward target inside the prompt stops at the input start."
+  (evil-ghostel-test--with-evil-buffer
+   (setq-local ghostel--term t)
+   (insert "> abc")
+   (let (sent)
+     (cl-letf (((symbol-function 'ghostel--send-encoded)
+                (lambda (key &rest _) (push key sent)))
+               ((symbol-function 'evil-ghostel--sync-render) #'ignore)
+               (ghostel--cursor-pos '(5 . 0))
+               (ghostel--cursor-char-pos 6))
+       (evil-ghostel-goto-input-position 1)
+       (should (= (point) 3))
+       (should (equal sent '("left" "left" "left")))))))
+
+(ert-deftest evil-ghostel-test-goto-input-position-stops-at-osc133-prompt ()
+  "A leftward target stops after a prompt only `ghostel-prompt' marks."
+  (evil-ghostel-test--with-evil-buffer
+   (setq-local ghostel--term t)
+   (insert (propertize "ab: " 'ghostel-prompt t) "xyz")
+   (let (sent)
+     (cl-letf (((symbol-function 'ghostel--send-encoded)
+                (lambda (key &rest _) (push key sent)))
+               ((symbol-function 'evil-ghostel--sync-render) #'ignore)
+               (ghostel--cursor-pos '(7 . 0))
+               (ghostel--cursor-char-pos 8))
+       (evil-ghostel-goto-input-position 1)
+       (should (= (point) 5))
+       (should (equal sent '("left" "left" "left")))))))
+
+(ert-deftest evil-ghostel-test-goto-input-position-stops-at-empty-osc133-prompt ()
+  "On an empty input a leftward target stays at the OSC 133 prompt's end."
+  (evil-ghostel-test--with-evil-buffer
+   (setq-local ghostel--term t)
+   (insert (propertize "$ " 'ghostel-prompt t))
+   (let (sent)
+     (cl-letf (((symbol-function 'ghostel--send-encoded)
+                (lambda (key &rest _) (push key sent)))
+               ((symbol-function 'evil-ghostel--sync-render) #'ignore)
+               (ghostel--cursor-pos '(2 . 0))
+               (ghostel--cursor-char-pos 3))
+       (evil-ghostel-goto-input-position 1)
+       (should (= (point) 3))
+       (should-not sent)))))
+
+(ert-deftest evil-ghostel-test-goto-input-position-unclamped-in-prompt-marked-input ()
+  "Typed text marked as prompt does not stop a leftward move.
+A shell that sends OSC 133 A without B marks it so; the prompt then
+ends at the cursor, at the end of the text or inside it."
+  (dolist (cursor '(13 10))
+    (evil-ghostel-test--with-evil-buffer
+     (setq-local ghostel--term t)
+     (insert (propertize "> echo hello" 'ghostel-prompt t))
+     (let (sent)
+       (cl-letf (((symbol-function 'ghostel--send-encoded)
+                  (lambda (key &rest _) (push key sent)))
+                 ((symbol-function 'evil-ghostel--sync-render) #'ignore)
+                 (ghostel--cursor-pos (cons (1- cursor) 0))
+                 (ghostel--cursor-char-pos cursor))
+         (should (= cursor (ghostel--cursor-row-input-start)))
+         (should-not (evil-ghostel--cursor-left-limit))
+         (evil-ghostel-goto-input-position 8)
+         (should (= (point) 8))
+         (should (equal sent (make-list (- cursor 8) "left"))))))))
+
+(ert-deftest evil-ghostel-test-goto-input-position-unclamped-without-prompt ()
+  "Rows without a prompt keep leftward moves despite a prompt-like character.
+Covers a soft-wrapped row and a regexp match ending past the cursor."
+  (pcase-dolist (`(,newline ,cursor-col) `((,(propertize "\n" 'ghostel-wrap t) 13)
+                                           ("\n" 2)))
+    (evil-ghostel-test--with-evil-buffer
+     (setq-local ghostel--term t)
+     (insert "$ echo aaaa" newline "foo $HOME bar")
+     (let* ((bol (line-beginning-position))
+            sent)
+       (cl-letf (((symbol-function 'ghostel--send-encoded)
+                  (lambda (key &rest _) (push key sent)))
+                 ((symbol-function 'evil-ghostel--sync-render) #'ignore)
+                 (ghostel--cursor-pos (cons cursor-col 1))
+                 (ghostel--cursor-char-pos (+ bol cursor-col)))
+         (evil-ghostel-goto-input-position bol)
+         (should (= (point) bol))
+         (should (= (length sent) cursor-col)))))))
 
 (ert-deftest evil-ghostel-test-dead-process-falls-back-to-plain-evil ()
   "After the child exits, evil-ghostel stops driving the terminal (issue #555).
@@ -1580,6 +1745,22 @@ live-terminal detection."
        (call-interactively #'evil-ghostel-paste-before)
        (should pasted)))))
 
+(ert-deftest evil-ghostel-test-paste-interactive-passes-register ()
+  "Interactive p/P hand the register chosen with \" to the paste."
+  (evil-ghostel-test--with-evil-buffer
+   (let (args)
+     (cl-letf (((symbol-function 'evil-ghostel--prompt-active-p) (lambda () t))
+               ((symbol-function 'evil-ghostel--do-paste)
+                (lambda (&rest a) (setq args a))))
+       (let ((evil-this-register ?a)
+             (current-prefix-arg 2))
+         (call-interactively #'evil-ghostel-paste-after)
+         (should (equal '(2 ?a t) args))
+         (call-interactively #'evil-ghostel-paste-before)
+         (should (equal '(2 ?a nil) args)))
+       (call-interactively #'evil-ghostel-paste-after)
+       (should (equal '(nil nil t) args))))))
+
 ;; -----------------------------------------------------------------------
 ;; Test: insert-state Ctrl key passthrough
 ;; -----------------------------------------------------------------------
@@ -1769,6 +1950,20 @@ The cursor is at column 2; `sent' collects the keys sent to the terminal."
     (should (= (point) 3))
     (should-not sent)))
 
+(ert-deftest evil-ghostel-test-insert-entry-from-copy-mode-prompt-marked-input ()
+  "Typed text marked as prompt does not clamp the kept column."
+  (evil-ghostel-test--with-readonly-fixture
+    (let ((inhibit-read-only t)
+          (inhibit-modification-hooks t))
+      (put-text-property (point-min) (point-max) 'ghostel-prompt t))
+    (setq-local ghostel--cursor-char-pos 13)
+    (cl-letf ((ghostel--cursor-pos '(12 . 0)))
+      (ghostel-copy-mode)
+      (move-to-column 4)
+      (evil-insert-state)
+      (should (= (point) 5))
+      (should (equal sent (make-list 8 "left"))))))
+
 (ert-deftest evil-ghostel-test-insert-entry-from-copy-mode-no-prompt-keeps-column ()
   "Without a detected prompt the kept column is not clamped to the cursor."
   (evil-ghostel-test--with-readonly-fixture
@@ -1904,6 +2099,75 @@ The cursor is at column 2; `sent' collects the keys sent to the terminal."
           (funcall (car commands)))
         (should (equal (list (cdr commands)) called))))))
 
+(defmacro evil-ghostel-test--with-bridged-prompt (&rest body)
+  "Run BODY in a bridged terminal at a shell prompt with typed input.
+The terminal comes from `ghostel-make-terminal'.  `sent' collects the
+bytes its SEND function receives."
+  (declare (indent 0))
+  `(progn
+     (skip-unless (fboundp 'ghostel--new))
+     (let* ((sent '())
+            (buf (ghostel-make-terminal
+                  " *evil-ghostel-test-bridged*" :size '(40 . 5)
+                  :send (lambda (data) (push data sent)))))
+       (unwind-protect
+           (with-selected-window (display-buffer buf)
+             (with-current-buffer buf
+               (ghostel-write-output "\e]133;A\e\\$ \e]133;B\e\\hello")
+               (ghostel--commit-frame buf)
+               (evil-local-mode 1)
+               (evil-ghostel-mode 1)
+               (evil-normal-state)
+               ,@body))
+         (when (buffer-live-p buf)
+           (kill-buffer buf))))))
+
+(ert-deftest evil-ghostel-test-open-line-signals-at-bridged-prompt ()
+  "O and o signal `user-error' at a live bridged prompt and send nothing."
+  (evil-ghostel-test--with-bridged-prompt
+    (should-not ghostel--process)
+    (should ghostel--pty-out-function)
+    (dolist (command '(evil-ghostel-open-above evil-ghostel-open-below))
+      (let ((text (buffer-string))
+            (pos (point)))
+        (setq sent '())
+        (should-error (funcall command) :type 'user-error)
+        (should (evil-normal-state-p))
+        (should (eq ghostel--input-mode 'semi-char))
+        (should (equal text (buffer-string)))
+        (should (= pos (point)))
+        (should-not sent)))))
+
+(ert-deftest evil-ghostel-test-open-line-falls-back-in-ended-bridge ()
+  "O and o run the evil command once `ghostel-end-terminal' ends a bridge."
+  (evil-ghostel-test--with-bridged-prompt
+    (ghostel-end-terminal)
+    (should-not ghostel--pty-out-function)
+    (dolist (commands '((evil-ghostel-open-above . evil-open-above)
+                        (evil-ghostel-open-below . evil-open-below)))
+      (let ((called '()))
+        (setq sent '())
+        (cl-letf (((symbol-function (cdr commands))
+                   (lambda (&rest _)
+                     (interactive)
+                     (push (cdr commands) called))))
+          (funcall (car commands)))
+        (should (equal (list (cdr commands)) called))
+        (should-not sent)))))
+
+(ert-deftest evil-ghostel-test-open-line-bridge-leaves-pty-commands-alone ()
+  "Only o and O count a live bridge; other commands still need a process."
+  (evil-ghostel-test--with-bridged-prompt
+    (should-not (evil-ghostel--terminal-live-p))
+    (should-not (evil-ghostel--prompt-active-p))
+    (should (evil-ghostel--prompt-active-p t))
+    (let ((ghostel--input-mode 'copy))
+      (should-not (evil-ghostel--prompt-active-p t)))
+    ;; A TUI on the alternate screen still gets the evil commands.
+    (ghostel-write-output "\e[?1049h")
+    (ghostel--commit-frame (current-buffer))
+    (should-not (evil-ghostel--prompt-active-p t))))
+
 (ert-deftest evil-ghostel-test-passthrough-ctrl-prefers-local-map-outside-semi-char ()
   "Outside semi-char, the local map's binding wins over `evil-insert-state-map'.
 Without this, a passthrough handler in the minor-mode aux map would
@@ -1934,6 +2198,114 @@ C-d (`ghostel-line-mode-delete-char-or-eof')."
         (evil-delete (point-min) (+ (point-min) 5) 'inclusive nil nil))
       (should (= bs-count 0))
       (should (equal " world" (buffer-string))))))
+
+;; Line mode: "out" scrollback row, "$ " prompt, input "foo bar" at
+;; 7..14, then app text "Try" on the row and a rule below, read-only
+;; around the input as line mode leaves it.
+(defconst evil-ghostel-test--line-tail-cases
+  '(("dw"  11 (evil-ghostel-delete 11 17 'exclusive) "foo ")
+    ("d$"  7  (evil-ghostel-delete 7 17 'inclusive) "")
+    ("d0"  11 (evil-ghostel-delete 5 11 'exclusive) "bar")
+    ("dd"  9  (evil-ghostel-delete 5 18 'line) "")
+    ("D"   11 (evil-ghostel-delete-line 11 11 nil) "foo ")
+    ("cc"  9  (evil-ghostel-change 5 18 'line) "")
+    ("C"   11 (evil-ghostel-change-line 11 17 'inclusive) "foo "))
+  "Line-mode operator cases: NAME POINT FORM INPUT-AFTER.")
+
+(ert-deftest evil-ghostel-test-line-mode-operators-stay-in-input ()
+  "Line-mode operators whose range runs past the input edit only the input."
+  (dolist (case evil-ghostel-test--line-tail-cases)
+    (pcase-let ((`(,name ,pos ,form ,expected) case))
+      (evil-ghostel-test--with-line-mode "out\n$ foo barTry\n──" 7 14
+        (ghostel--line-mode-apply-readonly 7 14)
+        (evil-normal-state)
+        (goto-char pos)
+        (eval form t)
+        (should (equal (list name (buffer-substring-no-properties
+                                   ghostel--line-input-start
+                                   ghostel--line-input-end)
+                             (buffer-substring-no-properties
+                              ghostel--line-input-end (point-max)))
+                       (list name expected "Try\n──")))))))
+
+(ert-deftest evil-ghostel-test-line-mode-operator-outside-input-unchanged ()
+  "A line-mode operator on a scrollback row is not moved into the input."
+  (evil-ghostel-test--with-line-mode "out\n$ foo barTry\n──" 7 14
+    (ghostel--line-mode-apply-readonly 7 14)
+    (evil-normal-state)
+    (goto-char 2)
+    (should-error (evil-ghostel-delete 1 5 'line) :type 'text-read-only)
+    (should (equal (buffer-substring-no-properties (point-min) (point-max))
+                   "out\n$ foo barTry\n──"))))
+
+(ert-deftest evil-ghostel-test-line-mode-end-of-line-stops-at-input ()
+  "In line mode `$' from inside the input stops at its last character."
+  (evil-ghostel-test--with-line-mode "out\n$ foo barTry\n──" 7 14
+    (ghostel--line-mode-apply-readonly 7 14)
+    (evil-normal-state)
+    (goto-char 8)
+    (evil-ghostel-end-of-line 1)
+    (should (= (point) 13)))
+  (evil-ghostel-test--with-line-mode "out\n$ Try\n──" 7 7
+    (ghostel--line-mode-apply-readonly 7 7)
+    (evil-normal-state)
+    (goto-char 7)
+    (evil-ghostel-end-of-line 1)
+    (should (= (point) 7))))
+
+(ert-deftest evil-ghostel-test-line-mode-delete-to-eol ()
+  "`d$' in line mode deletes to the input end, whatever `evil-move-beyond-eol'."
+  (dolist (beyond '(t nil))
+    (dolist (row '("out\n$ foo bar\n──" "out\n$ foo bar   RIGHT\n──"))
+      (evil-ghostel-test--with-line-mode row 7 14
+        (ghostel--line-mode-apply-readonly 7 14)
+        (switch-to-buffer (current-buffer))
+        (let ((evil-move-beyond-eol beyond))
+          (evil-normal-state)
+          (goto-char 11)
+          (execute-kbd-macro (kbd "d $"))
+          (should (equal (list beyond row (ghostel--line-mode-input-text))
+                         (list beyond row "foo "))))))))
+
+(ert-deftest evil-ghostel-test-line-mode-visual-change-inserts-in-input ()
+  "`Vc' in line mode clears the input and inserts at its start."
+  (evil-ghostel-test--with-line-mode "out\n$ foo barTry\n──" 7 14
+    (ghostel--line-mode-apply-readonly 7 14)
+    (switch-to-buffer (current-buffer))
+    (evil-normal-state)
+    (goto-char 9)
+    (execute-kbd-macro (kbd "V c"))
+    (should (evil-insert-state-p))
+    (should (= (point) 7))
+    (should (equal (ghostel--line-mode-input-text) ""))))
+
+(ert-deftest evil-ghostel-test-line-mode-empty-clamp-keeps-registers ()
+  "An operator the clamp empties leaves the kill ring and registers alone."
+  (evil-ghostel-test--with-line-mode "out\n$ foo barTry\n──" 7 14
+    (ghostel--line-mode-apply-readonly 7 14)
+    (evil-normal-state)
+    (let ((kill-ring (list "keep")))
+      (evil-set-register ?- "keep")
+      (goto-char 14)
+      (evil-ghostel-delete 14 15 'exclusive)
+      (should (equal kill-ring '("keep")))
+      (should (equal (evil-get-register ?-) "keep"))
+      (should (equal (ghostel--line-mode-input-text) "foo bar"))
+      (evil-ghostel-change 14 15 'exclusive)
+      (should (evil-insert-state-p))
+      (should (equal kill-ring '("keep"))))))
+
+(ert-deftest evil-ghostel-test-line-mode-dd-last-input-line-takes-newline ()
+  "`dd' on the last line of a multi-line input also deletes the newline before it."
+  (evil-ghostel-test--with-line-mode "out\n$ ab\ncdTry\n──" 7 12
+    (ghostel--line-mode-apply-readonly 7 12)
+    (evil-normal-state)
+    (goto-char 10)
+    (evil-ghostel-delete 10 16 'line)
+    (should (equal (ghostel--line-mode-input-text) "ab"))
+    (should (equal (buffer-substring-no-properties ghostel--line-input-end
+                                                   (point-max))
+                   "Try\n──"))))
 
 ;; -----------------------------------------------------------------------
 ;; Test: evil-undo advice
@@ -2080,8 +2452,10 @@ and with `ghostel--send-encoded' captured into the local list `sent'."
   "An out-of-range numeric prefix signals `user-error' and leaves state alone."
   (evil-ghostel-test--with-evil-buffer
    (setq evil-ghostel--escape-mode 'auto)
-   (should-error (evil-ghostel-toggle-send-escape 7) :type 'user-error)
-   (should (eq 'auto evil-ghostel--escape-mode))))
+   (setq evil-ghostel--escape-mode 'evil)
+   (dolist (n '(7 0 -1))
+     (should-error (evil-ghostel-toggle-send-escape n) :type 'user-error)
+     (should (eq 'evil evil-ghostel--escape-mode)))))
 
 (ert-deftest evil-ghostel-test-escape-mode-buffer-local ()
   "Setting the mode in one ghostel buffer must not leak into another."

@@ -68,7 +68,7 @@ Customize this when downloading pre-built modules from a fork or mirror."
 
 ;;; Native module download, compilation, and loading
 
-(defconst ghostel--minimum-module-version "0.60.0"
+(defconst ghostel--minimum-module-version "0.68.0"
   "Minimum native module version required by this Elisp version.
 Bump this only when the Elisp code requires a newer native module
 \(e.g. new Zig-exported function or changed calling convention).")
@@ -93,6 +93,10 @@ Returns nil if the platform is not recognized."
               ((and (eq system-type 'berkeley-unix)
                     (string-match-p "freebsd" system-configuration))
                "freebsd")
+              ;; musl cannot load glibc modules.
+              ((and (eq system-type 'gnu/linux)
+                    (string-match-p "-musl" system-configuration))
+               "linux-musl")
               ((eq system-type 'gnu/linux) "linux")
               ((eq system-type 'windows-nt) "windows")
               (t nil))))
@@ -530,7 +534,7 @@ triggers an interactive prompt."
   "Ensure the ghostel native module is loaded.
 When PROMPT-USER is non-nil (called from an interactive command like
 `ghostel'), missing or stale modules trigger `ghostel-module-auto-install'
-and load failures signal `user-error' so the calling flow aborts.
+and a module still not loaded signals `user-error' so the calling flow aborts.
 Otherwise (load time, including byte-compilation and Emacs 31's
 `user-lisp/' auto-compile), this function never prompts, downloads, or compiles,
 it only loads an existing module file and warns if it is stale.
@@ -607,8 +611,18 @@ entry points so tests run without the module present."
     ;; just when this call loaded the module.  Otherwise a stale .so
     ;; mapped in by an earlier load (e.g. sidecar absent at startup) is
     ;; silently kept and the user only ever sees the bare warning.
-    (when (and prompt-user (featurep 'ghostel-module))
-      (ghostel--check-module-version dir t))))
+    (when prompt-user
+      (if (featurep 'ghostel-module)
+          (ghostel--check-module-version dir t)
+        (unless (fboundp 'ghostel--new)
+          (user-error "Ghostel native module is not available; see M-x ghostel-download-module or M-x ghostel-module-compile"))))))
+
+(defun ghostel-ensure-module ()
+  "Load the native module, offering to install it when missing or stale.
+For commands of packages that make terminals, as with
+`ghostel-make-terminal'.  The offer follows `ghostel-module-auto-install'.
+Signal a `user-error' when no module is loaded afterwards."
+  (ghostel--load-module t))
 
 (provide 'ghostel-module-install)
 ;;; ghostel-module-install.el ends here

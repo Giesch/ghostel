@@ -4,8 +4,8 @@
 
 ;; Author: Daniel Kraus <daniel@kraus.my>
 ;; URL: https://github.com/dakra/ghostel
-;; Version: 0.60.0
-;; Package-Requires: ((emacs "28.1") (evil "1.0") (ghostel "0.52.0"))
+;; Version: 0.68.0
+;; Package-Requires: ((emacs "28.1") (evil "1.0") (ghostel "0.64.0"))
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 
 ;; This file is NOT part of GNU Emacs.
@@ -131,20 +131,23 @@ live buffers pick up the change."
 
 ;; Guard predicates
 
-(defun evil-ghostel--prompt-active-p ()
+(defun evil-ghostel--prompt-active-p (&optional bridged)
   "Return non-nil when evil-ghostel drives the shell's line editor.
 `evil-ghostel--terminal-live-p' on the main screen (not an alt-screen TUI):
 the state in which `evil-ghostel-*' commands route keys to the PTY instead of
-running `evil-*'."
-  (and (evil-ghostel--terminal-live-p)
+running `evil-*'.  BRIDGED is passed to `evil-ghostel--terminal-live-p'."
+  (and (evil-ghostel--terminal-live-p bridged)
        (not (ghostel-alt-screen-p))))
 
-(defun evil-ghostel--terminal-live-p ()
+(defun evil-ghostel--terminal-live-p (&optional bridged)
   "Return non-nil while a live semi-char terminal can receive keys.
-Gates raw passthrough keys (Ctrl, Delete) a TUI still wants."
+Gates raw passthrough keys (Ctrl, Delete) a TUI still wants.
+With BRIDGED non-nil, a bridged terminal with a SEND function counts too;
+`ghostel-end-terminal' removes that function."
   (and evil-ghostel-mode
        ghostel--term
-       ghostel--process (process-live-p ghostel--process)
+       (or (process-live-p ghostel--process)
+           (and bridged ghostel--pty-out-function))
        (eq ghostel--input-mode 'semi-char)))
 
 (defun evil-ghostel--line-mode-active-p ()
@@ -184,11 +187,19 @@ No window showing the buffer counts as following."
   (let ((win (get-buffer-window (current-buffer) t)))
     (or (null win) (ghostel--window-anchored-p win))))
 
+(defun evil-ghostel--cursor-bol ()
+  "Return the start of the terminal cursor's line, or nil."
+  (when ghostel--cursor-char-pos
+    (save-excursion
+      (goto-char ghostel--cursor-char-pos)
+      (line-beginning-position))))
+
 ;; Redraw: preserve Evil point/visual semantics.  Point follows the
 ;; cursor in insert/emacs state; in normal/motion state it follows
-;; exactly while parked at the cursor, and row-wise (keeping the user's
-;; column) while elsewhere on the cursor's row.  Off that row point
-;; stays put.  Visual markers are restored around the redraw.
+;; exactly while parked at the cursor, and keeps its column and its row
+;; offset from the cursor while elsewhere on or below the cursor's row.
+;; Above that row point stays put.  Visual markers are restored around
+;; the redraw.
 
 (defun evil-ghostel--around-redraw (orig-fn term &optional full force-sync)
   "Apply Evil point/visual handling around `ghostel--redraw'.
@@ -198,19 +209,19 @@ alt-screen and when the native renderer defers synchronized output."
            (not (ghostel--alt-screen-p term)))
       (let* ((visual-p (eq evil-state 'visual))
              ;; Sampled pre-render (window check included): only then does
-             ;; point on the cursor's row mean the user has not left the
-             ;; prompt; the render advances the cursor and a burst
+             ;; point on or below the cursor's row mean the user has not
+             ;; left the prompt; the render advances the cursor and a burst
              ;; un-anchors the window.
-             (on-row (and (memq evil-state '(normal motion))
+             (cursor-bol (evil-ghostel--cursor-bol))
+             (riding (and (memq evil-state '(normal motion))
                           (eq ghostel--input-mode 'semi-char)
-                          ghostel--cursor-char-pos
-                          (= (line-beginning-position)
-                             (save-excursion
-                               (goto-char ghostel--cursor-char-pos)
-                               (line-beginning-position)))
+                          cursor-bol
+                          (>= (point) cursor-bol)
                           (evil-ghostel--following-window-p)))
-             (tracked (and on-row (= (point) ghostel--cursor-char-pos)))
-             (saved-col (and on-row (not tracked) (current-column)))
+             (tracked (and riding (= (point) ghostel--cursor-char-pos)))
+             (saved-rows (and riding (not tracked)
+                              (count-lines cursor-bol (line-beginning-position))))
+             (saved-col (and saved-rows (current-column)))
              (saved-vb (and visual-p (bound-and-true-p evil-visual-beginning)
                             (marker-position evil-visual-beginning)))
              (saved-ve (and visual-p (bound-and-true-p evil-visual-end)
@@ -222,10 +233,15 @@ alt-screen and when the native renderer defers synchronized output."
            (tracked
             (when ghostel--cursor-char-pos
               (goto-char ghostel--cursor-char-pos)))
-           ;; Roamed within the cursor's row: follow the row, keep the column.
+           ;; Roamed on or below the cursor's row: keep the row offset and
+           ;; the column.
            (saved-col
             (when ghostel--cursor-char-pos
               (goto-char ghostel--cursor-char-pos)
+              (forward-line saved-rows)
+              ;; The buffer ends in an empty line below the last row.
+              (when (and (eobp) (bolp))
+                (forward-line -1))
               (move-to-column saved-col)))
            ;; Don't drag point to the cursor while the user reads scrollback;
            ;; redisplay would yank the viewport back to the bottom each frame.
@@ -248,14 +264,16 @@ alt-screen and when the native renderer defers synchronized output."
     (funcall orig-fn term full force-sync)))
 
 (defun evil-ghostel--anchor-inhibit (_window force)
-  "Veto ghostel's redraw anchor while point roams off the live cursor.
-A `ghostel-inhibit-anchor-functions' entry: returns non-nil in a motion-capable
-evil state with point off the cursor, unless FORCE."
+  "Keep ghostel's redraw anchor off a point roaming off the live cursor.
+A `ghostel-inhibit-anchor-functions' entry for a motion-capable evil state
+with point off the cursor: returns t above the cursor's row and `keep-point'
+on or below it.  Returns nil when FORCE."
   (and (not force)
        (evil-ghostel--prompt-active-p)
        (memq evil-state '(normal visual operator motion))
        ghostel--cursor-char-pos
-       (/= (point) ghostel--cursor-char-pos)))
+       (/= (point) ghostel--cursor-char-pos)
+       (if (< (point) (evil-ghostel--cursor-bol)) t 'keep-point)))
 
 ;; Cursor style: let evil control cursor shape
 
@@ -290,7 +308,7 @@ Insert entry first leaves copy or Emacs mode."
         (evil-ghostel--reset-cursor-point)
         (when col
           (move-to-column col)
-          (when-let* ((start (ghostel--cursor-row-input-start)))
+          (when-let* ((start (evil-ghostel--cursor-left-limit)))
             (goto-char (max (point) start))))))
     (when (evil-ghostel--prompt-active-p)
       (let ((trow (cdr ghostel--cursor-pos))
@@ -329,41 +347,13 @@ j / G / i / a act only in semi-char."
 ;; Input region: boundaries on the cursor row.  ghostel core provides the
 ;; prompt boundary (`ghostel-input-start-point'); we add the right edge.
 
-(defun evil-ghostel--fg-color (pos)
-  "Return the foreground color string of the cell at POS, or nil.
-The renderer stores each cell's color as a `face' plist `:foreground'."
-  (let ((face (get-text-property pos 'face)))
-    (cond ((and (consp face) (plist-member face :foreground))
-           (plist-get face :foreground))
-          ((facep face) (face-foreground face nil t)))))
-
-(defun evil-ghostel--greyed-out-p (color)
-  "Non-nil when COLOR (a hex string) is a dim, desaturated suggestion grey.
-Dim plus low-saturation is what separates a suggestion from a saturated
-syntax-highlight color (a cyan argument, a red invalid command)."
-  (let ((rgb (and (stringp color) (ignore-errors (color-values color)))))
-    (when rgb                              ; color-values channels are 0-65535
-      (let ((mx (apply #'max rgb))
-            (mn (apply #'min rgb)))
-        (and (< mx 49152)                  ; dim: not bright
-             (< (- mx mn) 13107))))))      ; grey: low saturation
-
 (defun evil-ghostel--suggestion-p (cursor region-end)
   "Non-nil when [CURSOR, REGION-END) looks like an autosuggestion.
-That is a single greyed-out color run to the region end, past typed input.
-Keys on `evil-ghostel--greyed-out-p', not luminance or color difference,
-which misfire under syntax highlighting (see comments below)."
+That is a single greyed-out color run to the region end, past typed input;
+see `ghostel--suggestion-p'."
   (and (evil-ghostel--input-start)            ; typed input precedes the cursor
        (< cursor region-end)                  ; a trailing run exists
-       (let ((typed (evil-ghostel--fg-color (1- cursor)))
-             (trail (evil-ghostel--fg-color cursor)))
-         (and trail
-              (not (equal trail typed))       ; trailing color differs from typed
-              (evil-ghostel--greyed-out-p trail) ; …and is a greyed-out color
-              ;; …uniform all the way to the end of the region:
-              (>= (or (next-single-property-change cursor 'face nil region-end)
-                      region-end)
-                  region-end)))))
+       (ghostel--suggestion-p cursor region-end (1- cursor))))
 
 (defun evil-ghostel--input-end ()
   "Return the position just after typed input on the cursor row, or nil.
@@ -400,6 +390,16 @@ collapsing the range — vterm's behaviour for shells without prompt tracking."
   (let ((s (ghostel-input-start-point)))
     (and s ghostel--cursor-char-pos (< s ghostel--cursor-char-pos) s)))
 
+(defun evil-ghostel--cursor-left-limit ()
+  "Return the input start the terminal cursor cannot move left of, or nil.
+A prompt ending at the cursor counts only when `ghostel-prompt-regexp' ends
+there too: a shell that sends OSC 133 A without B marks typed text as prompt."
+  (when-let* ((cursor ghostel--cursor-char-pos)
+              (start (ghostel--cursor-row-input-start))
+              ((or (< start cursor)
+                   (eql cursor (ghostel--regex-prompt-end cursor)))))
+    start))
+
 (defun evil-ghostel--clamp (beg end)
   "Clamp BEG..END to the editable input region; return a (BEG . END) cons.
 BEG is raised to `evil-ghostel--input-start', END lowered to
@@ -412,6 +412,19 @@ word) can't over-delete past the live input.  END is never below BEG."
          (b (if start (max beg start) beg))
          (e (if input-end (min end input-end) end)))
     (cons b (max b e))))
+
+(defun evil-ghostel--line-mode-clamp (beg end type)
+  "Clamp BEG..END of TYPE to the line-mode input; return (BEG END TYPE).
+A range that does not touch the input, or a block, is returned as is.
+A linewise range becomes exclusive, so `dd' and `cc' clear the input
+without reaching the read-only text around it."
+  (let ((start (marker-position ghostel--line-input-start))
+        (input-end (marker-position ghostel--line-input-end)))
+    (if (or (eq type 'block) (> beg input-end) (< end start))
+        (list beg end type)
+      (let ((b (min (max beg start) input-end)))
+        (list b (max b (min end input-end))
+              (if (memq type '(line screen-line)) 'exclusive type))))))
 
 
 ;; PTY-driven input editing.  Drive the shell's line editor (readline /
@@ -434,8 +447,9 @@ Loops `accept-process-output' (capped by
   "Drive the terminal cursor and Emacs point to buffer position POS.
 On the cursor row a rightward target is clamped to `evil-ghostel--input-end',
 so the move never right-arrows across a trailing autosuggestion, which the
-shell would accept (zsh-autosuggestions / fish).  Only meaningful in
-semi-char mode.  Returns non-nil when it ran.
+shell would accept (zsh-autosuggestions / fish).  A leftward one is clamped
+to the input start after a detected prompt.  Only meaningful in semi-char
+mode.  Returns non-nil when it ran.
 Both ends of the horizontal move are measured in buffer columns, so a
 cell the renderer hides under an oversized glyph counts the same for
 the cursor and the target."
@@ -447,13 +461,12 @@ the cursor and the target."
            (start-row-vp (cdr ghostel--cursor-pos))
            (target-row-vp (or (ghostel--viewport-row-at pos) start-row-vp))
            (dy (- target-row-vp start-row-vp)))
-      ;; Clamp only a rightward, same-row target: at end-of-input a right
-      ;; arrow accepts the greyed suggestion.
-      ;; `input-end' excludes it, so stopping there means we never accept.
-      (when (and (zerop dy)
-                 ghostel--cursor-char-pos
-                 (> pos ghostel--cursor-char-pos))
-        (setq pos (min pos (or (evil-ghostel--input-end) pos))))
+      ;; The shell cannot move left into the prompt.
+      (when (and (zerop dy) ghostel--cursor-char-pos)
+        (if (> pos ghostel--cursor-char-pos)
+            (setq pos (min pos (or (evil-ghostel--input-end) pos)))
+          (when-let* ((start (evil-ghostel--cursor-left-limit)))
+            (setq pos (max pos start)))))
       (let ((dx (- (save-excursion (goto-char pos) (current-column)) start-col)))
         (cond ((> dy 0) (dotimes (_ dy) (ghostel--send-encoded "down" "")))
               ((< dy 0) (dotimes (_ (abs dy)) (ghostel--send-encoded "up" ""))))
@@ -502,16 +515,27 @@ STRING through bracketed paste.  Only meaningful in `semi-char' mode."
   "Move to the last character of typed input on the cursor row.
 Like `evil-end-of-line' but stops before a trailing autosuggestion,
 right-aligned prompt, or padding (ghostel paints the whole row, so vanilla
-$ would walk into non-typed cells).  Off the cursor row, unchanged."
+$ would walk into non-typed cells).  In line mode, from inside the input,
+stops at its end.  Off the cursor row, unchanged."
   :type inclusive
-  (let ((input-end (and (evil-ghostel--prompt-active-p)
-                        (ghostel-point-on-cursor-row-p)
-                        (evil-ghostel--input-end))))
-    (evil-end-of-line count)
-    (when (and input-end (>= (point) input-end)
-               (ghostel-point-on-cursor-row-p)
-               (> input-end (line-beginning-position)))
-      (goto-char (1- input-end)))))
+  (if (and (evil-ghostel--line-mode-active-p)
+           (<= ghostel--line-input-start (point) ghostel--line-input-end))
+      (let ((start (marker-position ghostel--line-input-start))
+            (input-end (marker-position ghostel--line-input-end)))
+        (evil-end-of-line count)
+        (when (>= (point) input-end)
+          ;; At end of line `evil-end-of-line' makes the motion exclusive.
+          (goto-char (if (eq evil-this-type 'exclusive)
+                         input-end
+                       (max start (1- input-end))))))
+    (let ((input-end (and (evil-ghostel--prompt-active-p)
+                          (ghostel-point-on-cursor-row-p)
+                          (evil-ghostel--input-end))))
+      (evil-end-of-line count)
+      (when (and input-end (>= (point) input-end)
+                 (ghostel-point-on-cursor-row-p)
+                 (> input-end (line-beginning-position)))
+        (goto-char (1- input-end))))))
 
 (evil-define-motion evil-ghostel-next-line (count)
   "Move COUNT lines down, but not past the terminal cursor's row."
@@ -611,8 +635,9 @@ $ would walk into non-typed cells).  Off the cursor row, unchanged."
    (t (call-interactively #'evil-append-line))))
 
 (defun evil-ghostel--open-line (open-command)
-  "Run OPEN-COMMAND, or signal a `user-error' at a live prompt."
-  (when (evil-ghostel--prompt-active-p)
+  "Run OPEN-COMMAND, or signal a `user-error' at a live prompt.
+Counts live bridged terminals too, unlike the PTY-driven commands."
+  (when (evil-ghostel--prompt-active-p t)
     (user-error "Cannot open a line in the shell prompt; use I or A"))
   (call-interactively open-command))
 
@@ -635,8 +660,22 @@ $ would walk into non-typed cells).  Off the cursor row, unchanged."
 Ranges are limited to the current input, including per-row handling for
 block deletes.  Covers d, dd, x, and X."
   (interactive "<R><x><y>")
-  (if (not (evil-ghostel--prompt-active-p))
-      (evil-delete beg end type register yank-handler)
+  (cond
+   ((evil-ghostel--line-mode-active-p)
+    (pcase-let ((`(,b ,e ,clamped-type)
+                 (evil-ghostel--line-mode-clamp beg end type)))
+      ;; Like `dd' on a buffer's last line, take the newline before it.
+      (when (and (memq type '(line screen-line))
+                 (= e ghostel--line-input-end)
+                 (> b ghostel--line-input-start)
+                 (eq (char-before b) ?\n))
+        (setq b (1- b)))
+      ;; A range the clamp emptied leaves the registers alone.
+      (unless (and (= b e) (< beg end))
+        (evil-delete b e clamped-type register yank-handler))))
+   ((not (evil-ghostel--prompt-active-p))
+    (evil-delete beg end type register yank-handler))
+   (t
     (let* ((clamped (evil-ghostel--clamp beg end))
            (beg (car clamped))
            (end (cdr clamped)))
@@ -649,7 +688,7 @@ block deletes.  Covers d, dd, x, and X."
       (cond
        ((eq type 'block)
         (evil-apply-on-block #'evil-ghostel-delete-input-region beg end nil))
-       (t (evil-ghostel-delete-input-region beg end))))))
+       (t (evil-ghostel-delete-input-region beg end)))))))
 
 (evil-define-operator evil-ghostel-delete-line
   (beg end type register yank-handler)
@@ -660,7 +699,8 @@ Covers D."
   :motion nil
   :keep-visual t
   (interactive "<R><x><y>")
-  (if (not (evil-ghostel--prompt-active-p))
+  (if (not (or (evil-ghostel--prompt-active-p)
+               (evil-ghostel--line-mode-active-p)))
       (evil-delete-line beg end type register yank-handler)
     (let* ((beg (or beg (point)))
            (end (or end beg))
@@ -702,10 +742,22 @@ PTY-routed in semi-char, else `evil-change'.  `evil-ghostel-insert'
 drives the cursor itself, so empty ranges need no extra sync.
 Covers c, cc, s."
   (interactive "<R><x><y>")
-  (if (not (evil-ghostel--prompt-active-p))
-      (evil-change beg end type register yank-handler delete-func)
+  (cond
+   ((evil-ghostel--line-mode-active-p)
+    (pcase-let ((`(,b ,e ,clamped-type)
+                 (evil-ghostel--line-mode-clamp beg end type)))
+      ;; In visual state `evil-insert' would jump to the selection start.
+      (when (evil-visual-state-p)
+        (evil-exit-visual-state))
+      (goto-char b)
+      (if (and (= b e) (< beg end))
+          (evil-insert-state 1)
+        (evil-change b e clamped-type register yank-handler delete-func))))
+   ((not (evil-ghostel--prompt-active-p))
+    (evil-change beg end type register yank-handler delete-func))
+   (t
     (evil-ghostel-delete beg end type register yank-handler)
-    (evil-ghostel-insert)))
+    (evil-ghostel-insert))))
 
 (evil-define-operator evil-ghostel-change-line
   (beg end type register yank-handler)
@@ -714,10 +766,14 @@ Covers c, cc, s."
 Covers C."
   :motion evil-end-of-line-or-visual-line
   (interactive "<R><x><y>")
-  (if (not (evil-ghostel--prompt-active-p))
-      (evil-change-line beg end type register yank-handler)
+  (cond
+   ((evil-ghostel--line-mode-active-p)
+    (evil-ghostel-change beg end type register yank-handler))
+   ((not (evil-ghostel--prompt-active-p))
+    (evil-change-line beg end type register yank-handler))
+   (t
     (evil-ghostel-delete-line beg end type register yank-handler)
-    (evil-ghostel-insert)))
+    (evil-ghostel-insert))))
 
 (evil-define-operator evil-ghostel-substitute (beg end type register)
   "Substitute the next character.  Covers s."
@@ -784,7 +840,7 @@ unless at end-of-input, where a right arrow would accept a suggestion."
 (defun evil-ghostel-paste-after (&optional count register yank-handler)
   "Paste after the cursor via bracketed paste COUNT times from REGISTER.
 YANK-HANDLER is used by Evil outside live terminal input.  Covers p."
-  (interactive "P")
+  (interactive (list current-prefix-arg evil-this-register))
   (if (evil-ghostel--prompt-active-p)
       (evil-ghostel--do-paste count register t)
     (evil-paste-after count register yank-handler)))
@@ -792,7 +848,7 @@ YANK-HANDLER is used by Evil outside live terminal input.  Covers p."
 (defun evil-ghostel-paste-before (&optional count register yank-handler)
   "Paste before the cursor via bracketed paste COUNT times from REGISTER.
 YANK-HANDLER is used by Evil outside live terminal input.  Covers P."
-  (interactive "P")
+  (interactive (list current-prefix-arg evil-this-register))
   (if (evil-ghostel--prompt-active-p)
       (evil-ghostel--do-paste count register nil)
     (evil-paste-before count register yank-handler)))
@@ -959,7 +1015,7 @@ the default."
   (let ((target
          (cond (arg
                 (let ((n (prefix-numeric-value arg)))
-                  (or (nth (1- n) evil-ghostel--escape-modes)
+                  (or (and (> n 0) (nth (1- n) evil-ghostel--escape-modes))
                       (user-error
                        "Invalid prefix %d; use 1 (auto), 2 (terminal), or 3 (evil)"
                        n))))
@@ -1067,14 +1123,18 @@ Enabling installs global advice while any buffer has the mode enabled."
                   #'evil-ghostel--insert-state-entry nil t)
         ;; Let normal/visual/operator/motion-state navigation roam point off
         ;; the live cursor without the per-redraw anchor snapping it back.
+        ;; Late, so that another function's full veto wins over `keep-point'.
         (add-hook 'ghostel-inhibit-anchor-functions
-                  #'evil-ghostel--anchor-inhibit nil t)
+                  #'evil-ghostel--anchor-inhibit 90 t)
         (add-hook 'ghostel-readonly-enter-hook
                   #'evil-ghostel--readonly-enter nil t)
         (advice-add 'ghostel--redraw :around #'evil-ghostel--around-redraw)
         (advice-add 'ghostel--apply-cursor-style :around
                     #'evil-ghostel--override-cursor-style)
-        (evil-refresh-cursor))
+        (evil-refresh-cursor)
+        ;; Evil caches the active keymaps per buffer.
+        (when (bound-and-true-p evil-local-mode)
+          (evil-normalize-keymaps)))
     (remove-hook 'evil-insert-state-entry-hook
                  #'evil-ghostel--insert-state-entry t)
     (remove-hook 'evil-emacs-state-entry-hook

@@ -5,6 +5,7 @@ const Allocator = std.mem.Allocator;
 const gt = @import("ghostty-vt");
 
 const backend_types = @import("backend_types.zig");
+const RefCount = @import("RefCount.zig").RefCount;
 const emacs = @import("emacs.zig");
 const GhostelHandler = @import("handler.zig").GhostelHandler;
 const GhostelTerm = @import("GhostelTerm.zig");
@@ -15,6 +16,7 @@ const Backend = switch (builtin.os.tag) {
     else => @import("PosixPtyProcess.zig"),
 };
 const EventWriter = Backend.EventWriter;
+pub const ChildProcess = Backend.ChildProcess;
 
 const Self = @This();
 
@@ -27,14 +29,13 @@ pub const ProcessParams = backend_types.ProcessParams;
 
 alloc: Allocator,
 io: std.Io,
-// The terminal's process handle and the detached reader each own a reference.
-refcount: std.atomic.Value(usize) = .init(2),
+// The terminal owns the initial reference; the reader retains its own at spawn.
+refcount: RefCount(Self) = .init(1),
 
 backend_handoff_mutex: std.Io.Mutex = .init,
 write_mutex: std.Io.Mutex = .init,
 backend: ?Backend,
 event_writer: EventWriter,
-pid: i64,
 replica_name: [:0]u8,
 // Buffer event notifications so large terminal updates can be reported with
 // few writes to Emacs.
@@ -52,9 +53,11 @@ const LockedStream = struct {
         try self.process.owner.lock();
         defer self.process.owner.unlock();
         self.process.stream.nextSlice(data);
+        self.process.stream.handler.flushControlMode();
     }
 };
 
+/// Return the child with a reference owned by the caller.
 pub fn init(
     self: *Self,
     alloc: Allocator,
@@ -63,12 +66,20 @@ pub fn init(
     params: ProcessParams,
     owner: *GhostelTerm,
     event_fd: ChannelFd,
-) !void {
-    var backend = try Backend.init(alloc, io, size, params);
-    errdefer _ = backend.deinitAndWait();
-
+) !*ChildProcess {
+    // Register channel cleanup first so backend initialization cannot leak the fd.
     var event_writer = try EventWriter.init(event_fd);
     errdefer event_writer.close();
+
+    var backend = try Backend.init(alloc, io, size, params);
+    const child = backend.childHandle();
+    errdefer {
+        // Failed setup must not leave an unreachable child running.
+        child.terminate() catch |err| log.err("Failed to terminate uninitialized native child: {any}", .{err});
+        _ = backend.deinitAndWait();
+    }
+    child.refcount.retain();
+    errdefer child.refcount.release();
 
     var stream: @TypeOf(self.stream) = .init(.{ .allocator = alloc, .handler = .init(alloc, owner, self) });
     errdefer stream.deinit();
@@ -81,19 +92,21 @@ pub fn init(
         .io = io,
         .backend = backend,
         .event_writer = event_writer,
-        .pid = backend.pidValue(),
         .replica_name = replica_name,
         .owner = owner,
         .stream = stream,
     };
-    owner.retain();
-    errdefer owner.release();
+    owner.refcount.retain();
+    errdefer owner.refcount.release();
     if (builtin.mode == .debug) _ = active_readers.fetchAdd(1, .monotonic);
     errdefer if (builtin.mode == .debug) {
         _ = active_readers.fetchSub(1, .release);
     };
+    self.refcount.retain();
+    errdefer self.refcount.release();
     const thread = try std.Thread.spawn(.{}, Self.run, .{self});
     thread.detach();
+    return child;
 }
 
 pub fn ptyWrite(self: *Self, env: emacs.Env, data: []const u8) !void {
@@ -203,10 +216,6 @@ pub fn replicaName(self: *Self) [*:0]const u8 {
     return self.replica_name.ptr;
 }
 
-pub fn pidValue(self: *Self) i64 {
-    return self.pid;
-}
-
 fn effectFallible(self: *Self, comptime func: []const u8, args: anytype) !void {
     try self.writeEvent("(");
     try self.writeEvent(func);
@@ -271,13 +280,11 @@ fn run(self: *Self) void {
     self.owner.mutex.lockUncancelable(self.io);
     self.stream.deinit();
     self.owner.unlock();
-    self.owner.release();
+    self.owner.refcount.release();
     const event_writer = self.event_writer;
-    self.release();
+    self.refcount.release();
     if (builtin.mode == .debug) _ = active_readers.fetchSub(1, .release);
 
-    // This detached thread now reaps the child itself. Keep the channel open
-    // until actual child exit, and send the status after all terminal events.
     finishEventChannel(event_writer, backend.deinitAndWait());
 }
 
@@ -362,14 +369,12 @@ pub fn requestStop(self: *Self) void {
     if (self.backend) |*backend| backend.requestStop();
 }
 
-/// Debug shutdown only: release Emacs references before waiting for reader
-/// allocations to be freed. This does not wait for child exit.
+/// For debug builds: Waits until all readers have been shut down.
 pub fn waitForReaders() void {
     while (active_readers.load(.acquire) != 0) std.Thread.yield() catch {};
 }
 
-pub fn release(self: *Self) void {
-    if (self.refcount.fetchSub(1, .acq_rel) != 1) return;
+pub fn destroy(self: *Self) void {
     self.alloc.free(self.replica_name);
     self.alloc.destroy(self);
 }

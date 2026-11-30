@@ -12,15 +12,15 @@ const GhostelHandler = @import("handler.zig").GhostelHandler;
 const Renderer = @import("Renderer.zig");
 const RecursiveMutex = @import("RecursiveMutex.zig");
 const input = @import("input.zig");
-const kitty_graphics = @import("kitty_graphics.zig");
 const utils = @import("utils.zig");
 const parseHexColor = utils.parseHexColor;
 const platform = @import("platform.zig");
 const NativeProcess = @import("NativeProcess.zig");
+const ChildProcess = NativeProcess.ChildProcess;
+const RefCount = @import("RefCount.zig").RefCount;
 const WinSize = @import("backend_types.zig").WinSize;
 const ChannelFd = NativeProcess.ChannelFd;
 const ProcessParams = NativeProcess.ProcessParams;
-const ProcessPid = i64;
 const pty_utils = @import("pty_utils.zig");
 
 const Self = @This();
@@ -29,9 +29,11 @@ alloc: Allocator,
 io: std.Io,
 // Emacs owns one reference; each native reader retains one until its last
 // terminal access, including callbacks that temporarily unlock for pipe I/O.
-refcount: std.atomic.Value(usize) = .init(1),
+refcount: RefCount(Self) = .init(1),
 mutex: RecursiveMutex = .{},
 terminal: gt.Terminal,
+/// Creation options; their limits also govern restored snapshots.
+options: gt.Terminal.Options,
 stream: gt.Stream(GhostelHandler(*Self)),
 string_buffer: ?[]u8 = null,
 renderer: Renderer,
@@ -40,6 +42,8 @@ process: ?*NativeProcess = null,
 pty_size: WinSize = .{ .cols = 0, .rows = 0 },
 /// Light/dark as classified by Emacs for `ghostel-default`; reported via CSI 996/997.
 color_scheme: gt.device_status.ColorScheme = .dark,
+/// Name and version answered to XTVERSION; null answers libghostty's default.
+xtversion: ?[]u8 = null,
 
 /// Create a new terminal with the given dimensions and scrollback.
 pub fn init(
@@ -60,6 +64,7 @@ pub fn init(
         .alloc = alloc,
         .io = io,
         .terminal = try .init(io, alloc, opts),
+        .options = opts,
         .renderer = undefined,
         .stream = undefined,
     };
@@ -76,21 +81,17 @@ pub fn init(
 /// Release Emacs ownership without waiting for native event delivery.
 pub fn deinit(self: *Self) void {
     self.killNativeProcess();
-    self.release();
+    self.refcount.release();
 }
 
-pub fn retain(self: *Self) void {
-    _ = self.refcount.fetchAdd(1, .monotonic);
-}
-
-pub fn release(self: *Self) void {
-    if (self.refcount.fetchSub(1, .acq_rel) != 1) return;
+pub fn destroy(self: *Self) void {
     std.debug.assert(self.process == null);
 
     self.renderer.deinit();
     self.stream.deinit();
     self.terminal.deinit(self.alloc);
     if (self.string_buffer) |buf| self.alloc.free(buf);
+    if (self.xtversion) |v| self.alloc.free(v);
     self.alloc.destroy(self);
 }
 
@@ -101,9 +102,6 @@ pub fn redraw(self: *Self, force_full: bool, force_sync: bool) !bool {
     const env = emacs.current_env orelse return false;
     const pre_size = .{ self.terminal.cols, self.terminal.rows };
     if (!try self.renderer.redraw(env, force_full, force_sync)) return false;
-
-    _ = env.f("ghostel--kitty-clear", .{});
-    try kitty_graphics.emitPlacements(env, self);
 
     if (self.process) |proc| {
         const size = self.winSize();
@@ -141,6 +139,7 @@ pub fn vtWrite(self: *Self, data: []const u8) !void {
     try self.lock();
     defer self.unlock();
     self.stream.nextSlice(data);
+    self.stream.handler.flushControlMode();
 }
 
 pub fn ptyWrite(self: *Self, data: []const u8) !void {
@@ -148,10 +147,8 @@ pub fn ptyWrite(self: *Self, data: []const u8) !void {
     if (self.process) |proc| {
         try proc.ptyWrite(env, data);
     } else {
-        _ = env.funcall(
-            @field(emacs.sym, "process-send-string"),
-            &env.makeValues(.{ env.symbolValue("ghostel--process"), data }),
-        );
+        const bytes = env.makeUnibyteString(data);
+        _ = env.f("ghostel--pty-out", .{bytes});
         const exit = env.nonLocalExitGet();
         if (exit.status == .signal) {
             env.nonLocalExitClear();
@@ -162,6 +159,52 @@ pub fn ptyWrite(self: *Self, data: []const u8) !void {
 
 pub fn ptyWriteFromTerminal(self: *Self, data: []const u8) void {
     self.ptyWrite(data) catch {};
+}
+
+/// Replace the terminal with the snapshot DATA.  The terminal must have no
+/// native process, and its VT parser must be in the ground state, which a
+/// terminal that has seen no output satisfies.
+pub fn restoreSnapshot(self: *Self, env: emacs.Env, data: []const u8) !void {
+    try self.lock();
+    defer self.unlock();
+    if (self.process != null) return error.TerminalHasProcess;
+
+    var reader: std.Io.Reader = .fixed(data);
+    var decoded = try gt.snapshot.decodeExact(self.alloc, self.io, &reader, .{
+        .max_continuation_bytes = 1024 * 1024,
+        .kitty_image_storage_limit = self.options.kitty_image_storage_limit,
+    });
+    defer decoded.deinit(self.alloc);
+
+    // The old terminal and renderer stay intact until the new renderer
+    // exists, so a failure leaves the terminal as it was.
+    var old_terminal = self.terminal;
+    self.terminal = decoded.toOwned();
+
+    // Limits and default modes are host policy, not snapshot state.
+    self.terminal.setScrollbackMaxBytes(self.options.max_scrollback_bytes);
+    self.terminal.setScrollbackMaxLines(self.options.max_scrollback_lines);
+    var screens = self.terminal.screens.all.iterator();
+    while (screens.next()) |entry| {
+        entry.value.*.kitty_images.image_limits = self.options.kitty_image_loading_limits;
+    }
+    self.terminal.modes.default = self.options.default_modes;
+
+    const renderer = Renderer.init(self.alloc, env, &self.terminal) catch |err| {
+        self.terminal.deinit(self.alloc);
+        self.terminal = old_terminal;
+        return err;
+    };
+    // The old renderer's pin lives in the old terminal's page list.
+    self.renderer.term = &old_terminal;
+    self.renderer.deinit();
+    self.renderer = renderer;
+    old_terminal.deinit(self.alloc);
+
+    switch (decoded.continuation) {
+        .ground => {},
+        .bytes => |bytes| self.stream.nextSlice(bytes),
+    }
 }
 
 pub fn effect(_: *Self, comptime func: []const u8, args: anytype) void {
@@ -206,24 +249,31 @@ pub fn encodeMouse(
     col: i64,
     mods_val: i64,
 ) !bool {
-    const options = blk: {
+    const options, const pos = blk: {
         try self.lock();
         defer self.unlock();
-        break :blk gt.input.MouseEncodeOptions.fromTerminal(&self.terminal, .{
-            .screen = .{
-                .width = self.terminal.cols,
-                .height = self.terminal.rows,
-            },
-            .cell = .{ .width = 1, .height = 1 },
-            .padding = .{ .top = 0, .bottom = 0, .right = 0, .left = 0 },
-        });
+        const t = &self.terminal;
+        // An in-band column switch leaves the pixel size stale.
+        const cell_w = @max(1, t.width_px / t.cols);
+        const cell_h = @max(1, t.height_px / t.rows);
+        // The centre of the cell, clamped to the grid.
+        const x = std.math.clamp(col, 0, t.cols - 1) * cell_w + cell_w / 2;
+        const y = std.math.clamp(row, 0, t.rows - 1) * cell_h + cell_h / 2;
+        break :blk .{
+            gt.input.MouseEncodeOptions.fromTerminal(t, .{
+                .screen = .{ .width = t.cols * cell_w, .height = t.rows * cell_h },
+                .cell = .{ .width = cell_w, .height = cell_h },
+                .padding = .{ .top = 0, .bottom = 0, .right = 0, .left = 0 },
+            }),
+            gt.input.MouseEncodeEvent.Pos{ .x = @floatFromInt(x), .y = @floatFromInt(y) },
+        };
     };
 
     const event = gt.input.MouseEncodeEvent{
-        .action = @enumFromInt(action),
-        .button = @enumFromInt(button),
+        .action = @fromBackingInt(@intCast(action)),
+        .button = @fromBackingInt(@intCast(button)),
         .mods = @bitCast(@as(i16, @truncate(mods_val))),
-        .pos = .{ .x = @floatFromInt(col), .y = @floatFromInt(row) },
+        .pos = pos,
     };
 
     // Encode
@@ -263,22 +313,22 @@ pub fn encodePaste(self: *Self, data: []u8) !bool {
     };
     const slices = gt.input.encodePaste(data, options);
 
-    var wrote = false;
-    for (slices) |slice| {
-        if (slice.len == 0) continue;
-        try self.ptyWrite(slice);
-        wrote = true;
-    }
-    return wrote;
+    // zsh ends a paste at any gap longer than KEYTIMEOUT, and a remote
+    // terminal adds a round trip between writes, so send a single buffer.
+    const bytes = try std.mem.concat(self.alloc, u8, &slices);
+    defer self.alloc.free(bytes);
+    if (bytes.len == 0) return false;
+    try self.ptyWrite(bytes);
+    return true;
 }
 
 /// Resize the terminal. The col/row size gets committed on next redraw in order
 /// to ensure that the we fully render the very latest state in case any rows
 /// get promoted to scrollback due to vertical shrinking of the viewport.
-pub fn resize(self: *Self, cols: u16, rows: u16, cell_w: u16, cell_h: u16) !void {
+pub fn resize(self: *Self, cols: u16, rows: u16, cell_w: u32, cell_h: u32, pixel_scale: u32) !void {
     try self.lock();
     defer self.unlock();
-    try self.renderer.resize(cols, rows, cell_w, cell_h);
+    try self.renderer.resize(cols, rows, cell_w, cell_h, pixel_scale);
 }
 
 pub fn lock(self: *Self) !void {
@@ -289,13 +339,14 @@ pub fn unlock(self: *Self) void {
     self.mutex.unlock(self.io);
 }
 
+/// Return the child with a reference owned by the caller.
 pub fn spawnNativeProcess(
     self: *Self,
     command: [][:0]const u8,
     env: *const std.process.Environ.Map,
     cwd: [:0]const u8,
     event_fd: ChannelFd,
-) !ProcessPid {
+) !*ChildProcess {
     if (command.len == 0) return error.InvalidCommand;
 
     const initial_size = blk: {
@@ -309,7 +360,7 @@ pub fn spawnNativeProcess(
 
     const process = try self.alloc.create(NativeProcess);
     errdefer self.alloc.destroy(process);
-    try process.init(
+    const child = try process.init(
         self.alloc,
         self.io,
         initial_size,
@@ -319,14 +370,14 @@ pub fn spawnNativeProcess(
     );
     self.process = process;
     self.pty_size = initial_size;
-    return process.pidValue();
+    return child;
 }
 
 pub fn killNativeProcess(self: *Self) void {
     if (self.process) |process| {
         self.process = null;
         process.requestStop();
-        process.release();
+        process.refcount.release();
     }
 }
 
@@ -373,6 +424,13 @@ fn terminalFinalize(ptr: ?*anyopaque) callconv(.c) void {
     }
 }
 
+fn childFinalize(ptr: ?*anyopaque) callconv(.c) void {
+    if (ptr) |p| {
+        const child: *ChildProcess = @ptrCast(@alignCast(p));
+        child.refcount.release();
+    }
+}
+
 fn getProcessEnvironment(alloc: Allocator, env: emacs.Env) !std.process.Environ.Map {
     var env_map: std.process.Environ.Map = .init(alloc);
     errdefer env_map.deinit();
@@ -414,16 +472,18 @@ fn getProcessEnvironment(alloc: Allocator, env: emacs.Env) !std.process.Environ.
 pub const emacs_functions = [_]emacs.FunctionEntry{
     .{
         .name = "ghostel--new",
-        .arity = .{ 2, 5 },
+        .arity = .{ 2, 6 },
         .doc =
         \\Create a new ghostel terminal.
         \\
-        \\(ghostel--new ROWS COLS &optional MAX-SCROLLBACK KITTY-STORAGE-LIMIT KITTY-MEDIUMS)
+        \\(ghostel--new ROWS COLS &optional MAX-SCROLLBACK KITTY-STORAGE-LIMIT KITTY-MEDIUMS XTVERSION)
         \\
         \\KITTY-STORAGE-LIMIT is the kitty graphics image storage cap in bytes (default 320 MiB);
         \\0 disables kitty graphics entirely.
         \\KITTY-MEDIUMS is a bitfield: bit 0 = file medium, bit 1 = temp-file medium,
         \\bit 2 = shared-memory medium (default 0 = direct only).
+        \\XTVERSION is the name and version string answered to XTVERSION queries
+        \\(default "libghostty").
         \\
         \\The returned handle is buffer-affine: `ghostel--new' initializes
         \\renderer-owned buffer-local state in the current buffer, and later
@@ -479,7 +539,11 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
                 term.terminal.colors.foreground.default = .{ .r = 204, .g = 204, .b = 204 };
                 term.terminal.colors.background.default = .{ .r = 0, .g = 0, .b = 0 };
 
-                return env.makeUserPtr(terminalFinalize, term);
+                if (nargs > 5 and env.isNotNil(args[5])) {
+                    term.xtversion = try module_alloc.dupe(u8, try env.extractStringAlloc(module_alloc, args[5], &term.string_buffer));
+                }
+
+                return try env.makeUserPtr(terminalFinalize, term);
             }
         },
     },
@@ -501,13 +565,32 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
         },
     },
     .{
+        .name = "ghostel--restore-snapshot",
+        .arity = .{ 2, 2 },
+        .doc =
+        \\Replace TERM's state with the snapshot DATA.
+        \\
+        \\See `ghostel-restore-snapshot'.
+        \\
+        \\(ghostel--restore-snapshot TERM DATA)
+        ,
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                const term = env.getUserPtr(Self, args[0]) orelse return error.InvalidTerminalHandle;
+                const raw = try env.extractStringAlloc(module_alloc, args[1], &term.string_buffer);
+                try term.restoreSnapshot(env, raw);
+                return env.t();
+            }
+        },
+    },
+    .{
         .name = "ghostel--write-pty",
         .arity = .{ 2, 2 },
         .doc =
         \\Write raw bytes to TERM's PTY.
         \\
-        \\DATA is sent to the native PTY process when TERM owns one, or to
-        \\the buffer-local Emacs process for Emacs-managed PTY sessions.
+        \\DATA is sent to the native PTY process when TERM owns one, and
+        \\through `ghostel--pty-out' otherwise.
         \\
         \\(ghostel--write-pty TERM DATA)
         ,
@@ -523,11 +606,13 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
     },
     .{
         .name = "ghostel--set-size",
-        .arity = .{ 3, 5 },
+        .arity = .{ 3, 6 },
         .doc =
-        \\Resize the terminal.
+        \\Set the grid, logical cell dimensions and integer PIXEL-SCALE.
+        \\CELL-W, CELL-H and PIXEL-SCALE default to 1. Native code derives the
+        \\reported pixel dimensions and raster density from the same scale.
         \\
-        \\(ghostel--set-size TERM ROWS COLS &optional CELL-W CELL-H)
+        \\(ghostel--set-size TERM ROWS COLS &optional CELL-W CELL-H PIXEL-SCALE)
         ,
         .impl = struct {
             pub fn call(env: emacs.Env, nargs: isize, args: [*c]emacs.Value) !emacs.Value {
@@ -542,17 +627,22 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
                 // pre-cast) value would propagate into the OPT_SIZE answer, and
                 // some apps treat zero cell sizes as "kitty graphics not
                 // supported" and fall back to half-block rendering.
-                const cell_w: u16 = if (nargs > 3 and env.isNotNil(args[3])) blk: {
+                const cell_w: u32 = if (nargs > 3 and env.isNotNil(args[3])) blk: {
                     const raw = env.cast(i64, args[3]);
                     if (raw < 1) break :blk 1;
-                    break :blk std.math.cast(u16, raw) orelse 1;
+                    break :blk std.math.cast(u32, raw) orelse return error.OutOfRange;
                 } else 1;
-                const cell_h: u16 = if (nargs > 4 and env.isNotNil(args[4])) blk: {
+                const cell_h: u32 = if (nargs > 4 and env.isNotNil(args[4])) blk: {
                     const raw = env.cast(i64, args[4]);
                     if (raw < 1) break :blk 1;
-                    break :blk std.math.cast(u16, raw) orelse 1;
+                    break :blk std.math.cast(u32, raw) orelse return error.OutOfRange;
                 } else 1;
-                try term.resize(cols, rows, cell_w, cell_h);
+                const pixel_scale: u32 = if (nargs > 5 and env.isNotNil(args[5]))
+                    std.math.cast(u32, env.cast(i64, args[5])) orelse return error.OutOfRange
+                else
+                    1;
+                try env.checkNonLocalExit();
+                try term.resize(cols, rows, cell_w, cell_h, pixel_scale);
                 return env.nil();
             }
         },
@@ -606,7 +696,7 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
                 var encode_buf: [128]u8 = undefined;
                 const sent = try term.encode(&encode_buf, event);
                 return if (sent) |bytes|
-                    env.makeUnibyteString(bytes) orelse env.t()
+                    env.makeUnibyteString(bytes)
                 else
                     env.nil();
             }
@@ -861,12 +951,11 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
         .name = "ghostel--spawn-native-process",
         .arity = .{ 3, 3 },
         .doc =
-        \\Spawn COMMAND for TERM using the native PTY reader.
+        \\Spawn COMMAND on a PTY for TERM and return a retained child handle.
         \\
-        \\COMMAND is a list of argv strings.  PIPE is an Emacs pipe process
-        \\that acts as the Emacs-side process handle.  The native reader writes
-        \\Lisp event forms to it, then the reader writes a final numeric
-        \\exit status before closing it.
+        \\COMMAND is a list of argv strings.  PIPE receives Lisp event forms
+        \\followed by a numeric exit status, then closes.
+        \\Use `ghostel--native-child-pid' to retrieve its PID.
         \\
         \\(ghostel--spawn-native-process TERM COMMAND PIPE)
         ,
@@ -898,13 +987,54 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
                     env.f("expand-file-name", .{env.symbolValue("default-directory")}),
                 );
                 defer module_alloc.free(cwd);
-                const pid = try term.spawnNativeProcess(
+                const child = try term.spawnNativeProcess(
                     cmd.items,
                     &process_env,
                     cwd,
                     env.openChannel(pipe_val),
                 );
-                return env.makeInteger(pid);
+                errdefer {
+                    child.terminate() catch |err| {
+                        std.log.err("Failed to terminate unreturned native child: {any}", .{err});
+                    };
+                    term.killNativeProcess();
+                    child.refcount.release();
+                }
+                return try env.makeUserPtr(childFinalize, child);
+            }
+        },
+    },
+    .{
+        .name = "ghostel--native-child-pid",
+        .arity = .{ 1, 1 },
+        .doc =
+        \\Return the original PID of CHILD, including after it has exited.
+        \\
+        \\(ghostel--native-child-pid CHILD)
+        ,
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                const child = env.getUserPtr(ChildProcess, args[0]) orelse return error.InvalidChildHandle;
+                return env.makeInteger(child.pidValue());
+            }
+        },
+    },
+    .{
+        .name = "ghostel--terminate-native-child",
+        .arity = .{ 1, 1 },
+        .doc =
+        \\Force termination of CHILD without waiting for exit.
+        \\
+        \\CHILD is a handle returned by `ghostel--spawn-native-process'.
+        \\Safe after child exit; never signals a reused PID.
+        \\
+        \\(ghostel--terminate-native-child CHILD)
+        ,
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                const child = env.getUserPtr(ChildProcess, args[0]) orelse return error.InvalidChildHandle;
+                try child.terminate();
+                return env.nil();
             }
         },
     },
@@ -935,8 +1065,9 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
         .doc =
         \\Return t when TERM's foreground PTY appears to be reading a password.
         \\
-        \\This checks the active PTY's terminal attributes and returns nil when
-        \\there is no process or the PTY is not in canonical no-echo mode.
+        \\This checks the terminal attributes of the PTY of TERM's process, also
+        \\after the process exited, when another PTY may have taken its name.
+        \\Nil when there is no process or the PTY is not in canonical no-echo mode.
         \\
         \\(ghostel--pty-password-input-p TERM)
         ,
@@ -945,6 +1076,25 @@ pub const emacs_functions = [_]emacs.FunctionEntry{
                 if (env.isNil(args[0])) return env.nil();
                 const term = env.getUserPtr(Self, args[0]) orelse return error.InvalidTerminalHandle;
                 return if (try term.isPasswordMode()) env.t() else env.nil();
+            }
+        },
+    },
+    .{
+        .name = "ghostel--tty-password-input-p",
+        .arity = .{ 1, 1 },
+        .doc =
+        \\Return t when the PTY device PATH appears to be reading a password.
+        \\
+        \\Nil when PATH is not a readable tty or not in canonical no-echo mode.
+        \\
+        \\(ghostel--tty-password-input-p PATH)
+        ,
+        .impl = struct {
+            pub fn call(env: emacs.Env, _: isize, args: [*c]emacs.Value) !emacs.Value {
+                var buf: ?[]u8 = null;
+                defer if (buf) |b| module_alloc.free(b);
+                const path = try env.extractStringAlloc(module_alloc, args[0], &buf);
+                return if (pty_utils.isPasswordMode(path)) env.t() else env.nil();
             }
         },
     },

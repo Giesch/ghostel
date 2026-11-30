@@ -66,7 +66,9 @@ Like normal Emacs `C-k'.  Kill to end of line and put content in kill-ring."
          ("M" . ghostel-project-list-buffers))
   :config
   (add-to-list 'project-switch-commands '(ghostel-project "Ghostel") t)
-  (add-to-list 'project-switch-commands '(ghostel-project-list-buffers "Ghostel buffers") t))
+  (add-to-list 'project-switch-commands '(ghostel-project-list-buffers "Ghostel buffers") t)
+  ;; Have `project-kill-buffers' (C-x p k) kill the project's terminals too
+  (add-to-list 'project-kill-buffer-conditions '(derived-mode . ghostel-mode)))
 
 (use-package ghostel-eshell
   :hook (eshell-load . ghostel-eshell-visual-command-mode))
@@ -163,13 +165,15 @@ compile one (see [[#native-module][Native module]]).  Pre-built binaries are ava
 - =x86_64-macos= (Intel Mac)
 - =x86_64-linux=
 - =aarch64-linux=
+- =x86_64-linux-musl= (musl 1.2.5+: Alpine 3.20+, Chimera, ...)
+- =aarch64-linux-musl= (musl 1.2.5+)
 - =x86_64-freebsd=
 - =aarch64-android= (Termux)
 - =x86_64-windows=
 - =aarch64-windows=
 
 If you prefer to build from source or need a different platform, you will also
-need *exactly* [[https://ziglang.org/][Zig]] 0.17.0 - older or newer Zig versions will not build.  See
+need [[https://ziglang.org/][Zig]] 0.17.x - other minor versions will not build.  See
 [[#building-from-source][Building from source]].
 
 * Installation
@@ -307,7 +311,7 @@ Building is only needed if you do not want the pre-built binaries.  Ghostel
 vendors a generated =vendor/emacs-module.h=, so normal builds do not require
 local Emacs headers.
 
-Building requires *exactly* [[https://ziglang.org/][Zig]] 0.17.0 - older or newer Zig versions will not build.
+Building requires [[https://ziglang.org/][Zig]] 0.17.x - other minor versions will not build.
 Check your installed version with =zig version=.
 
 #+begin_src sh
@@ -477,11 +481,13 @@ etc. themselves.  =M-RET= (or =C-M-m=) is the sole escape hatch.
 
 Entered with =C-c C-e=.  *The terminal keeps running*, the buffer is read-only,
 and standard Emacs bindings fall through to the global map.  =isearch-forward=,
-=occur=, =M-x=, =C-SPC= + =M-w=, arrow keys, wheel scroll - all work unmodified.  The
-terminal keeps producing output and the buffer keeps growing.  While point sits
-on the live terminal cursor the window follows the new output; the moment you
-navigate away (or start a selection) the following stops and point stays where
-you put it, resuming once point returns to the cursor (=M->= jumps back to it).
+=occur=, =M-x=, =C-SPC= + =M-w=, arrow keys - all work unmodified.  The wheel scrolls
+the buffer, except over a fullscreen program that tracks the mouse, which receives
+it as in semi-char mode.  The terminal keeps producing output and the buffer keeps
+growing.  While point sits on the live terminal cursor the window follows the new
+output; the moment you navigate away (or start a selection) the following stops and
+point stays where you put it, resuming once point returns to the cursor (=M->= jumps
+back to it).
 
 With =ghostel-readonly-fast-exit= (the default), typing a character exits Emacs
 mode and sends it to the shell.  With it off, Emacs mode is a "look but don't
@@ -566,7 +572,8 @@ point like in any Emacs buffer.)  When ghostel is in a terminal-input mode and a
 TUI has DEC mouse-tracking enabled (1000/1002/1003 - htop, lazygit, etc.), the
 click is forwarded to the program and none of the above applies.  Copy, Emacs,
 and line modes keep normal Emacs mouse behavior even if terminal mouse tracking
-is active.
+is active, except that in Emacs mode the wheel goes to a fullscreen program that
+tracks the mouse.
 
 Double- and triple-click select the word and line under the cursor respectively,
 and protect that region the same way a drag does (from any window, focused or not).
@@ -612,7 +619,8 @@ Entered with =C-c C-l=.  Line mode buffers the user's input locally in Emacs -
 *no keystrokes are forwarded to the shell* while composing.  Full Emacs editing
 (=M-b=, =M-DEL=, =C-y= yank, =transpose-words=, etc.) works on the input region.
 Pressing =RET= sends the whole line to the shell in one write; bash receives it
-atomically, echoes and executes it.
+atomically, echoes and executes it.  Input wider than the terminal wraps onto
+further screen lines.
 
 The terminal stays live: output keeps streaming and the buffer keeps
 re-rendering while you compose.  A snapshot/restore step in the delayed-redraw
@@ -733,7 +741,8 @@ APIs are shared by both paths.
 :end:
 
 - *OSC 8 hyperlinks* - clickable URLs emitted by terminal programs (click or
-  =RET= to open).
+  =RET= to open).  A =file://= link's =#L23= or =#L23-L42= fragment opens the
+  file at that line, marking a line range as the region.
 - *Plain-text URL detection* - automatically linkifies =http://= and =https://=
   URLs even without OSC 8 (toggle with =ghostel-enable-url-detection=).
 - *File path detection* - patterns like =/path/to/file.el:42= become clickable,
@@ -793,14 +802,22 @@ Detection has two layers.  The primary signal mirrors libghostty's heuristic: th
 slave tty is in canonical mode with echo off, read via a small =tcgetattr= Zig
 binding.  This catches local programs that flip =!ECHO= (sudo, ssh's own prompt,
 gpg, ...).  A cursor-row regex fallback (=ghostel-password-prompt-regex=,
-defaulting to =comint-password-prompt-regexp=) covers cases the tty signal cannot
-see: when the foreground shell is on a remote host (=ghostel--remote-shell-p=,
-derived from the TRAMP =default-directory= ghostel keeps in sync via OSC 7), or
-when the local tty state could not be read.  Not using the regex for local
-shells avoids false positives from local raw-mode TUIs like vim or less, and
-structural anchoring keeps shell-typed lines such as =$ echo Password:= from
-triggering.  See =ghostel-debug-start= / =ghostel-debug-password-events-show=
-for diagnostics.
+defaulting to =comint-password-prompt-regexp=) covers the case the tty signal
+cannot see: a foreground shell on a remote host (=ghostel--remote-shell-p=,
+derived from the TRAMP =default-directory= ghostel keeps in sync via OSC 7).
+Not using the regex for local shells avoids false positives from local raw-mode
+TUIs like vim or less, and structural anchoring keeps shell-typed lines such as
+=$ echo Password:= from triggering.  See =ghostel-debug-start= /
+=ghostel-debug-password-events-show= for diagnostics.
+
+Behind a local relay or multiplexer, such as =zmx attach=, the buffer's own tty
+is in raw mode and never shows the program's echo state.  A package that knows a
+process on the tty the program runs on passes its pid to
+=ghostel-set-password-pid= in the terminal's buffer, and ghostel tests that tty
+as well, for as long as the process holds it.  For zmx, that is the =pid=
+=zmx list= prints for the session.  The password goes to the buffer's program,
+so the process must be on the tty that program's input reaches: pass nil once
+it is not, as when the relay detaches.
 
 The mode line shows = 🔒Password= while a prompt is open.  Wrong-password
 retries are detected automatically (the cursor moves to the new prompt row).
@@ -810,8 +827,24 @@ it does not linger in the heap.
 Detection is extensible via =ghostel-password-prompt-functions= - a chain of
 =(ROW) -> string-or-nil= sources tried in order.  The default reads with
 =read-passwd=; users prepend their own (auth-source / KeePass / pass / etc.) and
-the default acts as the fallback.  The defcustom docstring includes a
-TRAMP-aware =auth-source-pick-first-password= example.
+the default acts as the fallback.  This one answers =sudo= from =auth-source=,
+on the local machine and on remote hosts:
+
+#+begin_src emacs-lisp
+  (defun my-ghostel-auth-source (row)
+    (when (and row (string-match-p "^[[]sudo[]:]" row))
+      (auth-source-pick-first-password
+       :host (or (file-remote-p default-directory 'host)
+                 (system-name))
+       :port "sudo")))
+
+  (add-hook 'ghostel-password-prompt-functions #'my-ghostel-auth-source)
+#+end_src
+
+It finds an entry such as =machine HOST port sudo password SECRET= in
+=~/.authinfo.gpg=.  A source should match the prompt it answers, as this one
+does with =[sudo=: a remote prompt is recognized by its text alone, so a source
+that answers every prompt hands the password to whatever asks.
 
 ** Shell integration features
 :properties:
@@ -866,9 +899,9 @@ It supports both placement modes used by real-world tools:
 - *Unicode-placeholder placements* (U+10EEEE) - used by =yazi= and other modern
   image previewers to anchor images to the buffer's text grid.
 
-Pixel data is rendered through Emacs's built-in image support: PNG payloads are
-decoded by a vendored stb_image, and raw RGB/RGBA/Gray/GrayAlpha transmissions
-are converted to PPM in the native module - no external ImageMagick dependency.
+Images support cropping, scaling, and transparency, including overlapping
+images and placement on empty lines.  No ImageMagick installation or other
+external image-processing tool is required.
 
 Images need a graphical frame.  Buffers created in a terminal frame (=emacs
 -nw=, =emacsclient -t=) do not advertise the protocol, so apps that probe for
@@ -879,22 +912,27 @@ graphics support and pick image dimensions; without that, =timg= falls back to
 half-block rendering even when =TERM_PROGRAM=ghostty=.
 
 Cell pixel sizes are reported as physical pixels via =ghostel-cell-pixel-scale=
-(default =auto=, derived from display DPI).  On most displays this approximates
-standalone Ghostty's output; for pixel-perfect parity (especially on Linux
-Wayland with fractional scaling or non-standard DPI), set an explicit number.
+(default =auto=, rounding the frame's backing scale up to an integer).
+An explicit positive integer overrides both reported cell sizes and image
+resolution; for example, =2= forces HiDPI images when detection returns =1=.
 
 *** Limitations
 
-- *Alpha is dropped, not composited.*  All formats - raw RGBA, GrayAlpha, and
-  PNG - go through an RGBA→PPM conversion that strips the alpha channel (PNGs are
-  decoded to RGBA by libghostty's PNG hook at transmit time, then follow the same
-  path).  Transparent pixels render as whatever the underlying color value
-  happens to be (most decoders emit black).  Acceptable for thumbnails and
-  screenshots; not ideal for icons with semi-transparent edges.
-- *Virtual placements are stretched to their cell grid.*  A unicode-placeholder
-  placement whose =c=/=r= grid has a different aspect ratio than the image is
-  scaled to fill the grid, where kitty and Ghostty letterbox it.  =yazi= and
-  =timg= size the grid to the image, so the difference stays under one cell.
+- *Images replace text cell by cell.*  Completely transparent cells leave
+  ordinary underlying text alone; a partially covered cell replaces its text
+  display.  Resolved Unicode placeholders are image slots and stay hidden even
+  in transparent or letterboxed cells.  Alpha between images is composited, but
+  exact text/background blending is not guaranteed across Emacs display backends.
+- *All images render in front of text.*  Negative z values still determine
+  image-to-image ordering, but do not place images behind text or backgrounds.
+- *Scrollback is best effort.*  Untouched rows keep their image properties;
+  redraws reconstruct from current terminal state.  Historical images are
+  neither deliberately frozen nor actively kept in sync.  The image cache
+  limit does not bound images still referenced by buffer properties.
+- *Animation and relative placements rooted in Unicode placeholders* are not
+  currently rendered.
+- *Oversized rendering jobs* are omitted rather than blocking terminal text.
+  Individual row canvases and resampler working buffers are limited to 64 MiB.
 
 ** Calling Elisp from the shell
 :properties:
@@ -997,12 +1035,18 @@ program uses OSC 7501.
 
 Each terminal keeps one record per report id in =ghostel-program-status=, the
 program itself under the root id.  A new prompt or the process exit drops
-=working= and =blocked= records.  =done= and =error= stay until you send input to
-that terminal (=ghostel-status-auto-acknowledge=, default =input=), so a buffer you
-were not looking at still shows how its command ended.  Set it to =seen= to drop
-them as soon as the terminal is the buffer you are looking at, or to nil to
-keep them until =M-x ghostel-status-acknowledge= or the program itself clears
-them.
+=working=, =blocked= and =idle= records.  =done= and =error= stay until the terminal
+is the buffer you are looking at (=ghostel-status-auto-acknowledge=, default
+=seen=), so a buffer you were not looking at still shows how its command ended.
+Set it to =input= to keep them until you send input to that terminal, or to nil
+to keep them until =M-x ghostel-status-acknowledge= or the program itself clears
+them.  Acknowledging drops them, but the root record of a program still reporting
+its status with OSC 7501 becomes =idle=, with its app and title.  So
+=(ghostel-status-app "")= names an agent also while it waits at its prompt.  It
+also names a program that exited and left a =done= or =error= record you have not
+acknowledged.  Without shell integration, the app and title of a program that
+exits without =clear= can stay until another program reports its status or the
+shell exits.
 
 Every change runs =ghostel-program-status-functions= with =(ID OLD NEW)=.  The
 default members:
@@ -1050,6 +1094,9 @@ default members:
                                (symbol-name (plist-get new :state)))
                            :buttons (eq (plist-get new :kind) 'permission)))))
   #+end_src
+  =ghostel-status-attention-p= is nil while =ghostel-status-inhibit-notify= is
+  non-nil, as during a quiet =ghostel-set-program-status=; a member that
+  notifies on its own condition checks that variable.
 
 A root record's =title= takes the place of the OSC 2 title in =ghostel-title=
 and the buffer name.
@@ -1259,21 +1306,21 @@ Then add the appropriate gate to the remote shell config:
 
 #+begin_src bash
 # bash - ~/.bashrc on the remote host:
-if [[ "${INSIDE_EMACS%%,*}" = 'ghostel' || "$TERM" = 'xterm-ghostty' ]]; then
+if [[ "${INSIDE_EMACS%%,*}" = 'ghostel' || "$TERM" = 'xterm-ghostty' || "$TERM" = 'xterm-rex' ]]; then
     source ~/.local/share/ghostel/etc/shell/ghostel.bash
 fi
 #+end_src
 
 #+begin_src sh
 # zsh - ~/.zshrc on the remote host:
-if [[ "${${INSIDE_EMACS-}%%,*}" = 'ghostel' || "$TERM" = 'xterm-ghostty' ]]; then
+if [[ "${${INSIDE_EMACS-}%%,*}" = 'ghostel' || "$TERM" = 'xterm-ghostty' || "$TERM" = 'xterm-rex' ]]; then
     source ~/.local/share/ghostel/etc/shell/ghostel.zsh
 fi
 #+end_src
 
 #+begin_src fish
 # fish - ~/.config/fish/config.fish on the remote host:
-if string match -qr '^ghostel(,|$)' -- "$INSIDE_EMACS"; or test "$TERM" = 'xterm-ghostty'
+if string match -qr '^ghostel(,|$)' -- "$INSIDE_EMACS"; or test "$TERM" = 'xterm-ghostty'; or test "$TERM" = 'xterm-rex'
     source ~/.local/share/ghostel/etc/shell/ghostel.fish
 end
 #+end_src
@@ -1285,7 +1332,7 @@ end
 source ~/.local/share/ghostel/etc/shell/ghostel.nu
 #+end_src
 
-The two-clause gate covers both ways a remote ghostel shell can be reached:
+The gate covers the ways a remote ghostel shell can be reached:
 
 - *TRAMP-launched ghostel* (=M-x ghostel= from a =/ssh:host:= path) rewrites
   =INSIDE_EMACS= to =ghostel,tramp:VER= on the remote.  The =${INSIDE_EMACS%%,*}=
@@ -1296,17 +1343,22 @@ The two-clause gate covers both ways a remote ghostel shell can be reached:
   Ghostel sets =TERM=xterm-ghostty= in the local PTY shell environment (controlled
   by =ghostel-term=), so any =ssh= spawned from inside the buffer inherits and
   forwards that value.
+- *Plain =ssh REMOTE= from a [[https://www.superlogical.com/rex][Rex]] terminal*, such as a block shown in Emacs
+  through rexel.  Rex sets =TERM=xterm-rex=, its own name for Ghostty's
+  terminfo entry, once =rex terminfo setup= has run, and its ssh configuration
+  forwards that value only to hosts recorded with =rex terminfo host install=.
+  Other hosts receive =xterm-256color= and the gate does not match.
 
-False positives - situations where the second clause matches but the session is
-not actually ghostel - include any =ssh= from a non-ghostel ghostty terminal,
-nested ssh hops carrying the same =TERM= through, and anyone who manually exports
+False positives - situations where a =TERM= clause matches but the session is
+not actually ghostel - include any =ssh= from a non-ghostel ghostty terminal or
+from Rex.app, nested ssh hops carrying the same =TERM= through, and anyone who manually exports
 =TERM=xterm-ghostty=.  Sourcing the integration in those cases is harmless: OSC 7
 / OSC 133 work in plain ghostty and kitty too (the cwd report uses kitty's
 =kitty-shell-cwd://= scheme, which other terminals ignore), and =ghostel_cmd=
 becomes a no-op without ghostel on the other end.
 
 If you customize =ghostel-term= to something other than =xterm-ghostty=, the
-second clause will not match.  Drop it and rely on TRAMP-launched ghostel for
+=xterm-ghostty= clause will not match.  Drop it and rely on TRAMP-launched ghostel for
 remote integration, or replace it with a match against your customized =TERM=.
 
 The integration scripts provide directory tracking (OSC 7), prompt navigation
@@ -1364,6 +1416,13 @@ terminfo and ghostel's shell integration, without touching any rc file there:
 
 A plain =ssh REMOTE= afterwards is unchanged: the pushed files are inert until
 =ghostel ssh-install= hooks the login shell.
+
+The push reads ghostel's files from =EMACS_GHOSTEL_PATH=.  ghostel sets it in
+the shells it starts.  Where it names no ghostel install, as in a shell that
+sources the script from its rc file in tmux or a Rex terminal, the bash, zsh
+and fish scripts set it to the ghostel tree the script file lives in.  nushell
+needs it in the environment.  The push follows symlinks, so a tree of links
+that a package manager builds works too.
 
 When =ghostel-ssh-install-terminfo= is enabled, plain =ssh= is shadowed by
 =ghostel_ssh=; otherwise nothing happens unless you call it by name.
@@ -1453,7 +1512,7 @@ ssh wrapper is unnecessary.
 
 Set =(setq ghostel-term "xterm-256color")= to drop =TERM=xterm-ghostty= locally.
 No advertisement, no terminfo gymnastics, no synchronized output fast-path
-either.
+either.  XTVERSION queries are answered as =libghostty= instead of =ghostty=.
 
 * Configuration
 :properties:
@@ -1467,26 +1526,26 @@ tables below group them by area; defaults shown are the out-of-the-box values.
 
 ** Process and environment
 
-| Variable                             | Default                                       | Description                                                                                                                                                                                              |
-|--------------------------------------+-----------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
-| =ghostel-shell=                        | =$SHELL= (else =/bin/sh=)                         | Shell program to run.  A string, or a list of executable + args.                                                                                                                                         |
-| =ghostel-use-native-pty=               | =t=                                             | Use the native PTY reader for local buffers.  Remote TRAMP buffers always use Emacs processes.                                                                                                           |
-| =ghostel-term=                         | ="xterm-ghostty"=                               | Value of =TERM=.  Advertises the bundled terminfo's full capability set.  Set to ="xterm-256color"= to fall back.                                                                                            |
-| =ghostel-environment=                  | =nil=                                           | Extra env vars (list of ="KEY=VALUE"= strings; bare ="KEY"= unsets).  Honored via dir-locals.                                                                                                                |
-| =ghostel-macos-login-shell=            | =t= on macOS                                    | Wrap the shell via =login(1)= so it starts as a login shell (matches Terminal.app / Ghostty).                                                                                                              |
-| =ghostel-pre-spawn-hook=               | =nil=                                           | Hook run just before =make-process=; =process-environment= is bound for last-minute env tweaks.                                                                                                              |
-| =ghostel-buffer-name=                  | ="*ghostel*"=                                     | Default buffer name.                                                                                                                                                                                     |
-| =ghostel-project-buffer-scope=         | =both=                                          | How project commands scope buffers: =default-directory=, =identity=, or =both=.                                                                                                                                |
-| =ghostel-buffer-name-function=         | =nil=                                           | Maps OSC 2 title + =default-directory= to a buffer name (nil return keeps it); nil (default) disables renaming.  =ghostel-buffer-name-by-title= and =ghostel-buffer-name-by-directory= are ready-made choices. |
-| =ghostel-buffer-identification-format= | ="%b (%.30t)"=                                  | =format-spec= string for =mode-line-buffer-identification=: =%b= buffer name, =%t= terminal title, =%d= abbreviated =default-directory=.  nil leaves the mode line alone.                                            |
-| =ghostel-annotation-title-width=       | =30=                                            | Column cap for the title in the buffer pickers' completion annotations; nil shows the full title.  See [[#picker-annotations][Picker annotations]].                                                                            |
-| =ghostel-kill-buffer-on-exit=          | =t=                                             | Kill the buffer when the shell process exits.                                                                                                                                                            |
-| =ghostel-query-before-killing=         | =auto=                                          | Confirm before killing a live buffer / =save-buffers-kill-emacs=: =t=, =nil=, or =auto= (while something other than the shell holds the terminal's foreground).                                                                                          |
-| =ghostel-exit-functions=               | =nil=                                           | Hook run with =(BUFFER EVENT)= when the terminal process exits.                                                                                                                                            |
-| =ghostel-command-start-functions=      | =nil=                                           | Hook run with =(BUFFER)= on OSC 133 C (command start).                                                                                                                                                     |
-| =ghostel-command-finish-functions=     | =nil=                                           | Hook run with =(BUFFER EXIT-STATUS)= on OSC 133 D (command finish).                                                                                                                                        |
-| =ghostel-foreground-change-functions=  | =nil=                                           | Hook run with =(BUFFER PGID COMM)= when the PTY's foreground process group changes.  Needs no shell integration; only fires while the buffer is displayed.                                                 |
-| =ghostel-bookmark-check-dir=           | =t=                                             | Restore the working directory when jumping to a ghostel [[#bookmarks][bookmark]] (=cd= into a reused buffer that moved).                                                                                                   |
+| Variable                             | Default                                   | Description                                                                                                                                                                                              |
+|--------------------------------------+-------------------------------------------+----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
+| =ghostel-shell=                        | =explicit-shell-file-name=, =$ESHELL=, =$SHELL= | Shell program to run.  A string, or a list of executable + args.                                                                                                                                         |
+| =ghostel-use-native-pty=               | =t=                                         | Use the native PTY reader for local buffers.  Remote TRAMP buffers always use Emacs processes.                                                                                                           |
+| =ghostel-term=                         | ="xterm-ghostty"=                           | Value of =TERM=.  Advertises the bundled terminfo's full capability set.  Set to ="xterm-256color"= to fall back.                                                                                            |
+| =ghostel-environment=                  | =nil=                                       | Extra env vars (list of ="KEY=VALUE"= strings; bare ="KEY"= unsets).  Honored via dir-locals.                                                                                                                |
+| =ghostel-macos-login-shell=            | =t= on macOS                                | Wrap the shell via =login(1)= so it starts as a login shell (matches Terminal.app / Ghostty).                                                                                                              |
+| =ghostel-pre-spawn-hook=               | =nil=                                       | Hook run just before =make-process=; =process-environment= is bound for last-minute env tweaks.                                                                                                              |
+| =ghostel-buffer-name=                  | ="*ghostel*"=                                 | Default buffer name.                                                                                                                                                                                     |
+| =ghostel-project-buffer-scope=         | =both=                                      | How project commands scope buffers: =default-directory=, =identity=, or =both=.                                                                                                                                |
+| =ghostel-buffer-name-function=         | =nil=                                       | Maps OSC 2 title + =default-directory= to a buffer name (nil return keeps it); nil (default) disables renaming.  =ghostel-buffer-name-by-title= and =ghostel-buffer-name-by-directory= are ready-made choices. |
+| =ghostel-buffer-identification-format= | ="%b (%.30t)"=                              | =format-spec= string for =mode-line-buffer-identification=: =%b= buffer name, =%t= terminal title, =%d= abbreviated =default-directory=.  nil leaves the mode line alone.                                            |
+| =ghostel-annotation-title-width=       | =30=                                        | Column cap for the title in the buffer pickers' completion annotations; nil shows the full title.  See [[#picker-annotations][Picker annotations]].                                                                               |
+| =ghostel-kill-buffer-on-exit=          | =t=                                         | Kill the buffer when the shell process exits.                                                                                                                                                            |
+| =ghostel-query-before-killing=         | =auto=                                      | Confirm before killing a live buffer / =save-buffers-kill-emacs=: =t=, =nil=, or =auto= (while something other than the shell holds the terminal's foreground).                                                  |
+| =ghostel-exit-functions=               | =nil=                                       | Hook run with =(BUFFER EVENT)= when the terminal process exits.                                                                                                                                            |
+| =ghostel-command-start-functions=      | =nil=                                       | Hook run with =(BUFFER)= on OSC 133 C (command start).                                                                                                                                                     |
+| =ghostel-command-finish-functions=     | =nil=                                       | Hook run with =(BUFFER EXIT-STATUS)= on OSC 133 D (command finish).                                                                                                                                        |
+| =ghostel-foreground-change-functions=  | =nil=                                       | Hook run with =(BUFFER PGID COMM)= when the PTY's foreground process group changes.  Needs no shell integration; only fires while the buffer is displayed.                                                 |
+| =ghostel-bookmark-check-dir=           | =t=                                         | Restore the working directory when jumping to a ghostel [[#bookmarks][bookmark]] (=cd= into a reused buffer that moved).                                                                                                   |
 
 ** Native module
 
@@ -1516,10 +1575,10 @@ tables below group them by area; defaults shown are the out-of-the-box values.
 | =ghostel-adaptive-fps=              | =t=       | Adaptive frame rate (shorter delay after idle, stop timer when idle).                                                                                                    |
 | =ghostel-immediate-redraw-interval= | =0.05=    | Max seconds since last keystroke for immediate redraw.                                                                                                                   |
 | =ghostel-inhibit-redraw-functions=  | =nil=     | Abnormal hook (each fn called with the buffer); if any returns non-nil the redraw is deferred.  Used by add-ons such as =ghostel-ime=.                                     |
-| =ghostel-inhibit-anchor-functions=  | =nil=     | Abnormal hook (each fn called with WINDOW and FORCE); non-nil skips anchoring that window.  Used by add-ons such as =evil-ghostel=.                                        |
+| =ghostel-inhibit-anchor-functions=  | =nil=     | Abnormal hook (each fn called with WINDOW and FORCE); non-nil skips anchoring that window, =keep-point= only its point snap.  Used by add-ons such as =evil-ghostel=.        |
 | =ghostel-readonly-enter-hook=       | =nil=     | Hook run after entering copy or Emacs mode.  Used by add-ons such as =evil-ghostel=.                                                                                     |
-| =ghostel-readonly-change-hook=      | =nil=     | Hook run after =buffer-read-only= changes: process spawn and exit, input-mode switches.                                                                                  |
-| =ghostel-cell-pixel-scale=          | =auto=    | Physical:logical pixel ratio for cell-size reporting (=auto= derives from DPI).                                                                                            |
+| =ghostel-readonly-change-hook=      | =nil=     | Hook run after =buffer-read-only= changes: process spawn and exit, input-mode switches, a bridged terminal made or ended.                                                |
+| =ghostel-cell-pixel-scale=          | =auto=    | Integer pixel multiplier for cell reporting and image rendering (=auto= rounds frame backing scale up).                                                                   |
 | =ghostel-glyph-scale-floor=         | =0.0=     | Minimum scale for glyphs that don't fit the cell (=0.0= preserves grid alignment; =1.0= renders CJK at natural size).                                                        |
 | =ghostel-line-spacing=              | =0=       | Extra vertical space below each row (int = pixels, float = fraction of line height).  Non-zero leaves gaps in box-drawing and block glyphs and between kitty image rows. |
 
@@ -1547,7 +1606,7 @@ tables below group them by area; defaults shown are the out-of-the-box values.
 |-----------------------------------+------------------------------------+--------------------------------------------------------------------------|
 | =ghostel-detect-password-prompts=   | =t=                                  | Watch for password prompts and pop =read-passwd=.                          |
 | =ghostel-password-prompt-functions= | =(ghostel--default-password-source)= | Sources tried in order to obtain a password (prepend auth-source, etc.). |
-| =ghostel-password-prompt-regex=     | =comint-password-prompt-regexp=      | Cursor-row regex fallback (remote shells, or unreadable local tty).      |
+| =ghostel-password-prompt-regex=     | =comint-password-prompt-regexp=      | Cursor-row regex for remote shells.                                      |
 | =ghostel-password-prompt-debounce=  | =0.2=                                | Seconds to wait after a rising edge before opening =read-passwd=.          |
 
 ** Notifications and progress
@@ -1559,7 +1618,7 @@ tables below group them by area; defaults shown are the out-of-the-box values.
 | =ghostel-program-status-functions=    | mode line and notify members | Hook for OSC 7501 / OSC 9;4 status records, =(ID OLD NEW)=.       |
 | =ghostel-status-notify-states=        | =(blocked done error)=         | Attention states: notify, =ghostel-status-next= and pickers.      |
 | =ghostel-status-indicator-states=     | =(blocked done error working)= | States =ghostel-status-indicator-mode= counts terminals in.       |
-| =ghostel-status-auto-acknowledge=     | =input=                        | Drop done and error records on =input=, when =seen=, or never.      |
+| =ghostel-status-auto-acknowledge=     | =seen=                         | Acknowledge done and error when =seen=, on =input=, or never.       |
 | =ghostel-status-mode-line-labels=     | =emoji=                        | =emoji=, =words= or an alist of =format-spec= labels.                 |
 | =ghostel-spinner-type=                | =progress-bar=                 | Spinner while working without a percentage; nil for plain text. |
 
@@ -2063,6 +2122,12 @@ narrow key (or any other source property) can be changed
 with =consult-customize=, e.g.
 ~(consult-customize consult-ghostel-source-hidden :narrow ?t)~.
 
+#+vindex: consult-ghostel-sources
+#+vindex: consult-ghostel-project-sources
+=consult-ghostel= itself picks from the sources in =consult-ghostel-sources=
+and =consult-ghostel-project= from those in =consult-ghostel-project-sources=,
+lists like =consult-buffer-sources= that other packages can add a source to.
+
 The mode also makes =consult-line= match across soft line wraps in Ghostel
 buffers: rows joined by wrap newlines become one search candidate, so a path or
 command that wrapped mid-word is still found.  It also adds a /Ghostel/ group
@@ -2222,7 +2287,7 @@ to your config.
 | =M-x ghostel-shell-command=            | =async-shell-command= in a ghostel terminal (see [[#shell-commands][Shell commands]]).     |
 | =M-x ghostel-status-next=              | Switch to the next terminal needing attention, most urgent first.         |
 | =M-x ghostel-status-indicator-mode=    | Count terminals by program status in every mode line.                     |
-| =M-x ghostel-status-acknowledge=       | Drop the done and error records of the current terminal.                  |
+| =M-x ghostel-status-acknowledge=       | Drop done and error records; a program still reporting becomes idle.      |
 | =M-x ghostel-clear=                    | Clear the visible screen, keeping scrollback.                             |
 | =M-x ghostel-clear-scrollback=         | Clear screen and scrollback.                                              |
 | =M-x ghostel-semi-char-mode=           | Switch to semi-char input mode (default).                                 |
@@ -2271,6 +2336,10 @@ terminals like =*ghostel*= and =*ghostel*<2>= easy to tell apart.  A program
 status ([[#notifications-and-progress][Notifications and Progress]]) comes first, as in the terminal's mode line.
 =ghostel-annotation-title-width= caps the title at 30 columns; set it to nil
 for the full title.
+
+#+vindex: ghostel-annotation-function
+A buffer's =ghostel-annotation-function= is called in that buffer without
+arguments; the string it returns goes between the status and the title.
 
 [[https://github.com/minad/marginalia][Marginalia]] replaces annotations for the whole =buffer= category with its own,
 which hides the title.  The [[#consult-integration][consult-ghostel]] package handles this
@@ -2342,20 +2411,107 @@ a real TTY with no shell integration.  Both read =default-directory=, and both
 accept an optional IDENTITY alist stored as the buffer's =ghostel-identity=
 for later lookup (=ghostel-create= takes a =display-buffer= action as its
 second argument before IDENTITY).
-=ghostel-project-buffer-list= prompts to choose a project when there is no
-current one.
+=ghostel-project-buffer-list= takes an optional project and otherwise prompts to
+choose one when there is no current project.
+
+=ghostel-find-buffer-by-identity= returns the terminal buffer with a given
+identity, and =ghostel-next-instance= the next free =instance= number for an
+identity without one.
+
+** Bridged terminals
+:properties:
+:custom_id: bridged-terminals
+:end:
+#+cindex: bridged terminal
+#+cindex: multiplexer
+#+findex: ghostel-make-terminal
+#+findex: ghostel-end-terminal
+#+findex: ghostel-write-output
+#+findex: ghostel-set-size
+#+findex: ghostel-terminal-size
+#+findex: ghostel-window-size
+#+findex: ghostel-fit-window
+#+findex: ghostel-restore-snapshot
+#+findex: ghostel-set-directory
+#+findex: ghostel-update-buffer-name
+#+findex: ghostel-set-command-running
+#+findex: ghostel-last-prompt
+#+findex: ghostel-set-program-status
+#+findex: ghostel-status-label
+#+findex: ghostel-set-password-pid
+#+findex: ghostel-theme-colors
+#+findex: ghostel-ensure-module
+
+A bridged terminal has no process.  A client package, such as one for a
+terminal multiplexer, writes it the output of a terminal that runs elsewhere
+and receives what is typed into it:
+
+#+begin_src emacs-lisp
+(with-current-buffer
+    (ghostel-make-terminal "*remote*"
+                           :size '(80 . 24)             ; (COLS . ROWS)
+                           :send #'my-send-bytes        ; typed input and replies
+                           :resize #'my-request-size    ; called with (COLS . ROWS)
+                           :send-files #'my-send-files) ; files dropped or pasted
+  (ghostel-write-output "hello\r\n"))                   ; output of the remote program
+#+end_src
+
+| =ghostel-make-terminal=       | Make a terminal without a process, in a new buffer or an existing one.               |
+| =ghostel-end-terminal=        | Ends a terminal whose other side is gone; the buffer stays as a read-only snapshot.  |
+| =ghostel-write-output=        | Writes output of the remote program to the terminal.                                 |
+| =ghostel-set-size=            | Gives the terminal the size the remote side decided on, as =(COLS . ROWS)=.          |
+| =ghostel-terminal-size=       | The size the terminal was last given, as =(COLS . ROWS)=.                            |
+| =ghostel-window-size=         | The size fitting the windows that show the buffer, as =(COLS . ROWS)=.               |
+| =ghostel-fit-window=          | Sizes a window's terminal to its windows now.                                        |
+| =ghostel-restore-snapshot=    | Loads a libghostty snapshot into a terminal that has seen no output.                 |
+| =ghostel-set-directory=       | Sets the terminal's directory when the client learns it without OSC 7.               |
+| =ghostel-update-buffer-name=  | Renames the buffer by =ghostel-buffer-name-function= when a client's state changes.  |
+| =ghostel-set-command-running= | Records a command's start or end when the client learns it without OSC 133.          |
+| =ghostel-last-prompt=         | The newest prompt the shell marked with OSC 133, to tell whether one came since.     |
+| =ghostel-set-program-status=  | Replaces the program status records with those the remote side keeps.                |
+| =ghostel-status-label=        | The label the mode line shows for program status records, also without a buffer.     |
+| =ghostel-set-password-pid=    | Detects password prompts on the tty of a process on this machine; returns that tty.  |
+| =ghostel-theme-colors=        | The colors of ghostel's faces, for a remote side that answers color queries itself.  |
+
+The functions are called in the terminal's buffer.  Without =:send= the
+buffer is read-only, and only =ghostel-set-size= resizes a bridged terminal.
+=ghostel-make-terminal= makes an ended terminal's buffer a terminal again.
+=ghostel-make-terminal= never asks to install the native module and signals
+an error without one, so it is safe in a process filter.  A command that
+makes terminals calls =ghostel-ensure-module= first: it offers to install a
+missing or stale module and signals a =user-error= when none is loaded.
+=ghostel-write-output= with a non-nil second argument drops the terminal's
+replies, for a remote side that answers the program's queries itself.
+=ghostel-set-size= redraws at once, also in copy mode, so that output after
+it is read at the new size.
+=ghostel-set-program-status= takes a list of =(ID . RECORD)= as in
+=ghostel-program-status= and runs =ghostel-program-status-functions= only for
+records added, changed or removed; with a non-nil second argument none of
+them notifies.  =ghostel-status-label= takes the same list, of one terminal or
+several, and returns the label with its percent signs not doubled, or nil
+when nothing shows.
+=ghostel-send-string= with a non-nil second argument sends bytes that do not
+count as typed: the mark, the input mode and the scroll position stay.
 
 ** Project integration
 :properties:
 :custom_id: project-integration
 :end:
 
-=ghostel-project= opens a terminal in the current project's root directory with a
+=ghostel-project= switches to the project's most recently used terminal, as
+scoped by =ghostel-project-buffer-scope=, or opens one in the project root with a
 project-prefixed buffer name.  To make it available from =project-switch-project=
 (=C-x p p=):
 
 #+begin_src emacs-lisp
 (add-to-list 'project-switch-commands '(ghostel-project "Ghostel") t)
+#+end_src
+
+=project-kill-buffers= (=C-x p k=) leaves Ghostel buffers alone.  To have it
+kill a project's terminals too:
+
+#+begin_src emacs-lisp
+(add-to-list 'project-kill-buffer-conditions '(derived-mode . ghostel-mode))
 #+end_src
 
 * Running tests

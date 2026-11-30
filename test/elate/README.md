@@ -15,23 +15,49 @@ the parallel bash/zsh/fish/python3 sessions from the evil-ghostel rewrite
   on the load-path (self-locating), enables the modes, disables
   `ghostel-macos-login-shell`. `evil` resolves from `../evil` or `$ELATE_EVIL_DIR`.
 - `matrix/shells.json` — **one templated scenario driven once per shell** (`bash, zsh,
-  fish, nu`; they share the `echo`-style editing flow). 26 ops: motions/edits `i a A I x
-  X dw 2dw cw c dd cc D C s S r 3r u . ~`, visual `v e d`, paste `p P`, and insert-mode
+  fish, nu`; they share the `echo`-style editing flow). 29 ops: motions/edits `i a A I x
+  X dw 2dw cw c dd cc D C s S r 3r u . ~`, insert entry from inside the prompt `0 i`
+  `0 a` (point must land on the input start), `0 i wrap` on a soft-wrapped input row
+  holding a prompt-like `%` (insert at column 0 of that row), visual `v e d`, paste `p P`, and insert-mode
   Ctrl passthrough `C-w C-u C-a/C-e`. `{{shell}}`/`{{echo}}`/`{{setup}}` fill the shell
   specifics; `{{u_expect}}` flips the nu-only known failure to `xfail`.
   Plus 4 word-boundary ops (`ciw-path b-dw-path ciW-path opt-out`); see the
   word-boundary section below.
 - `matrix/python3.json` — the REPL, kept separate because it has no `echo` and its
-  operator tokens don't word-split cleanly (word-heavy/passthrough ops omitted). 12 ops.
+  operator tokens don't word-split cleanly (word-heavy/passthrough ops omitted). 13 ops.
 - `matrix/boundary-<shell>-ghostel.json` — the input-region boundary suite (autosuggestion,
   right prompt, syntax-highlight tail, multi-line) on bash/zsh/fish/nu; see the boundary-suite
   section below.
 - `matrix/tracking-ghostel.json` — normal-state point tracking across streamed output
   (#228 / #454); see the point-tracking section below.
+- `lib/inline-tui.sh` — an inline (main-screen) TUI for the tracking suite: output
+  grows above an input row holding the cursor, with three static rows below it.
+- `matrix/motions-evil-ghostel.json`, `matrix/yank-evil-ghostel.json`,
+  `matrix/escape-evil-ghostel.json`, `matrix/modes-evil-ghostel.json` — the rest of the
+  evil surface on zsh: motions and insert-state keys, yanking output to the prompt, ESC
+  routing, options and lifecycle; see the evil-surface section below.
 - `matrix/word-boundaries-ghostel.json` — double-click selection under evil-ghostel's
   Vim-style syntax table, on bash; see the word-boundary section below.
+- `matrix/paste-ghostel.json` — every kind of paste into a live shell, one variant per
+  shell, on both PTY backends; see the paste section below.
 - `matrix/readonly-evil-ghostel.json` / `matrix/readonly-ghostel.json` — copy and Emacs
   mode entry and exit, with and without evil; see the read-only section below.
+- `matrix/line-wrap-ghostel.json` — line-mode input wider than the terminal; see the
+  line-wrap section below.
+- `lib/prompt-tui.sh` — an inline (main-screen) TUI for the line-wrap suite, shaped like an
+  agent prompt: output grows above an input row holding the cursor, with a rule and a
+  status row below it.
+- `matrix/prompt-nav-ghostel.json` — previous/next-prompt and imenu landing with a two-line
+  prompt, consecutive empty prompts as separate stops; one variant per shell (`zsh`,
+  `zsh-theme` where the theme's precmd is always last, `bash`, `fish`):
+  `elate run --keep-going --variant zsh test/elate/matrix/prompt-nav-ghostel.json`.
+  The setup file resolves relative to the scenario, and shells resolve from `PATH`.
+  Missing shells skip the run; use `--set shell=/path/to/shell` to select another binary.
+- `matrix/input-start-ghostel.json` — where line mode starts its input without shell
+  integration; see the input-start section below.
+- `matrix/line-suggestion-ghostel.json` / `matrix/line-suggestion-evil-ghostel.json` —
+  line mode hiding an app-drawn autosuggestion, and evil operators editing only the input
+  next to it; see the line-suggestion section below.
 
 ## Running (elate 0.11.0+)
 
@@ -63,7 +89,7 @@ detection) and nu needs an `e` echo-helper (nu's `echo` doesn't join its args).
 
 ## Input-region boundary suite (autosuggestion / right-prompt / syntax-tail)
 
-The 26-op `shells.json` matrix runs on bash, which has no autosuggestion, right prompt, or
+The 29-op `shells.json` matrix runs on bash, which has no autosuggestion, right prompt, or
 syntax highlighting, so it never exercises `evil-ghostel--input-end` -- the color-based
 detection that stops Evil rightward motions/operators at the *typed* input end instead of
 walking into shell-rendered ghost text. `matrix/boundary-<shell>-ghostel.json` targets
@@ -112,6 +138,8 @@ Soft-wrapped *single*-line input (one logical line wider than the window) is sti
 automated: narrow-width output wraps too, so the shell-as-oracle assertion can't anchor
 across the soft-wrap newline; that stays covered by ERT
 (`...end-of-line-excludes-autosuggestion`, `...replace-count-excludes-soft-wraps`).
+The `0 i wrap` and `wrap-C-a` groups wrap on a run of spaces instead, which `echo`
+collapses, so their output fits one row.
 
 ## Point-tracking suite (normal state vs streamed output)
 
@@ -134,6 +162,12 @@ elate run --keep-going --format json test/elate/matrix/tracking-ghostel.json
   row-wise tracking must still carry point to the new prompt.
 - **row-roam** — `0` on the prompt row, then a background burst: point rides the
   cursor's row at its own column, never snapped onto the cursor.
+- **tui-row-roam** — `lib/inline-tui.sh` streams 60 frames above an input row with
+  three static rows below the cursor: point elsewhere on the cursor's row must keep
+  riding it and the window must stay anchored (redisplay alone does not scroll while
+  point is still visible).
+- **tui-below** — the same stream with point two rows below the cursor: it keeps its
+  row offset and column.
 
 The parked groups send ESC only after a short idle inside a `sleep 2` prefix so it
 lands exactly on the cursor (the esc-clamp group covers the atomic RET+ESC timing).
@@ -180,7 +214,8 @@ semi-char (and insert state under evil), so one failure does not cascade.
 - **plain** -- `fast-exit`, `nested-fast-exit` (a key typed in copy mode entered from
   Emacs mode is sent), `nested-q` (`q` leaves read-only mode entirely), `prompt-nav`
   (`C-c M-p`), `isearch`, `RET` (off a link: exit and run), `freeze` (held output
-  renders on exit).
+  renders on exit), `wrap-C-a` (`C-a` on a soft-wrapped input row holding a prompt-like
+  `%` goes to column 0).
 
 ```sh
 elate run --keep-going --format json test/elate/matrix/readonly-evil-ghostel.json
@@ -193,22 +228,21 @@ elate run --keep-going --format json test/elate/matrix/readonly-ghostel.json
 the probes these scenarios assert on: `ghostel-elate--vt` feeds raw escape bytes to the
 terminal through a file the shell cats (typing ESC at a readline prompt turns it into
 meta keys), `ghostel-elate--kitty-cells` / `ghostel-elate--kitty-slices` list every
-kitty image slice in the buffer (text-property and overlay paths) with its cell
-geometry, and `ghostel-elate--has-line` is a whole-line regexp search.
+row-image span in the buffer with its cell geometry, and `ghostel-elate--has-line` is a whole-line regexp search.
 
 - `matrix/kitty-ghostel.json` -- **GUI session** (image display is gated on
   `display-graphic-p`; assertions are structural, no screenshot). Groups: `pin-relative`
   (a pinned 4x2 root, a relative child at H=1/V=2, a child at H=-2 clipped to two
-  visible columns with slice x=2, children at H=200 and V=100 not drawn), `delete`
-  (`d=a`), `overlay` (rows shorter than the placement use the before-string overlay),
+  visible columns, children at H=200 and V=100 not drawn), `delete`
+  (`d=a`), `blank-row-padding` (short rows get spaces carrying image properties),
   `virtual` (U=1 on a U+10EEEE placeholder run; `d=i` removes it),
   `evict` (a placement whose rows left the scrollback limit does not reappear at the
   top of the viewport), `virtual-flood` (a 3-row virtual placement pushed into
   scrollback by 40 trailing lines in one feed stays fully tagged), `virtual-two-images`
   (two placeholder runs on one line resolve to their own image each), `source-rect`
   (a scale-to-fit placement naming its full size as the source rect renders every
-  pixel; a sub-rect placement hands Emacs only the cropped pixels, checked on the
-  slice's PPM `:data`).
+  pixel; a sub-rect placement produces correctly sized PNG row images). Exact
+  crop pixels and alpha blending are also checked by the native ERT suite.
 - `matrix/scrollback-ghostel.json` -- TTY, 60x24. Retention is floored at ~2 standard
   pages regardless of `ghostel-max-scrollback` (ghostty clamps the byte limit up).
   Groups: `evict` (5000 rows: oldest gone, newest kept, buffer bounded),
@@ -218,7 +252,7 @@ geometry, and `ghostel-elate--has-line` is a whole-line regexp search.
   count). Never runs `clear(1)`: it sends `CSI 3 J`, which erases scrollback.
 
 ```sh
-elate run --keep-going --format json test/elate/matrix/kitty-ghostel.json
+elate run --keep-going --format json --set repo="$PWD" test/elate/matrix/kitty-ghostel.json
 elate run --keep-going --format json test/elate/matrix/scrollback-ghostel.json
 ```
 
@@ -245,6 +279,119 @@ elate run --keep-going --format json test/elate/matrix/sync-output-ghostel.json
 elate run --keep-going --format json test/elate/matrix/shell-integration-ghostel.json
 ```
 
+## Line-wrap suite (plain ghostel, TTY 60x16, zsh)
+
+`matrix/line-wrap-ghostel.json` drives line mode with input wider than the 59-column
+terminal. Batch ERT cannot cover it: batch Emacs ignores overlay newlines when counting
+screen lines and reports no position as visible. Groups: `wrap` (the input breaks after
+column 59 and point follows onto the next row), `right-prompt` (a zsh `RPROMPT` stays on
+the prompt row instead of wrapping below it), `send` (`RET` sends the input without the
+breaks), `follow` (output arriving under a wrapped input at the window bottom leaves the
+input in view with point at its end), `clear` (`CSI H CSI 2 J` leaves the prompt on the
+top row, also once the input wraps), `exit` (leaving line mode drops the breaks),
+`rows-below` (in `lib/prompt-tui.sh`, a wrapped input pushes the rule and status row
+down; the window keeps following and the next redraw brings them back into view).
+
+```sh
+elate run --keep-going --format json test/elate/matrix/line-wrap-ghostel.json
+```
+
+## Input-start suite (plain ghostel, TTY 60x16, zsh, shell integration off)
+
+`matrix/input-start-ghostel.json` enters line mode on prompt rows that continue past the
+cursor, where only `ghostel-prompt-regexp` locates the prompt. Groups: `right-prompt` (a
+zsh `RPROMPT`: the input starts after `% `, not before `RIGHT`), `border` (a boxed row
+`| > ` + padding + `|`: the input starts at the cursor's column 4 and reaches the program).
+
+```sh
+elate run --keep-going --format json test/elate/matrix/input-start-ghostel.json
+```
+
+## Line-suggestion suite (plain ghostel, TTY 60x16, zsh)
+
+`matrix/line-suggestion-ghostel.json` draws Claude Code's empty prompt with `printf` (a
+grey `❯`, an inverse cursor on the suggestion's first character, the rest faint word by
+word) and holds it with `read`. Groups: `empty` (no input: the suggestion stays visible),
+`typing` (typed input hides it across redraws), `cleared` (deleting the input shows it
+again), `send` (RET sends only the typed input).
+
+`matrix/line-suggestion-evil-ghostel.json` draws the same row under evil-ghostel and edits
+the input in normal state. Groups: `change-line` (`C`), `delete-word` (`dw` on the last
+word), `end-of-line` (`$ x` deletes the last input character), `delete-line` (`dd` clears
+the input and the suggestion shows again), `change-whole-line` (`cc`, then sending sends
+only the input). Each checks that the app's text after the input is untouched.
+
+```sh
+elate run --keep-going --format json test/elate/matrix/line-suggestion-ghostel.json
+elate run --keep-going --format json test/elate/matrix/line-suggestion-evil-ghostel.json
+```
+
+## Paste suite (plain ghostel, TTY 120x40, every shell and both PTY backends)
+
+`matrix/paste-ghostel.json` pastes text whose lines call `t`, a function the variant's setup
+defines to print its argument followed by `-ok`, so the shell shows what ran and when. A
+pasted line must not run before RET. Groups:
+
+- **kinds of text:** `single`, `multi` (three lines), `trailing-nl`, `large` (300 lines,
+  about 11 KB, across the 4096-byte write chunks, every line counted), `unicode`,
+  `ctrl-bytes` (C-c and ESC arrive as spaces), `injection` (an `ESC[201~` inside the
+  paste cannot end it early), `tab`, `crlf`.
+- **without bracketed paste:** `unbracketed` pastes into `sed`; each newline arrives as a
+  CR and no bracket reaches the program.
+- **entry points:** `C-y`, `yank-pop` (M-y erases a multi-line paste), `ghostel-paste`
+  (`C-c C-y`), `xterm-paste`, `drop-text`, `foreign-insert` (text another command inserts
+  into the buffer) and `line-mode` (a yanked multi-line input runs line by line on RET).
+
+Variants are `bash`, `zsh`, `fish`, `nu` and `python3`; `--set native=nil` runs the Emacs
+PTY instead of the native one. `{{go}}` is the key that runs a pasted edit: `RET RET` on
+python3, whose REPL waits for a blank line after a multi-statement block.
+
+```sh
+S=test/elate/matrix/paste-ghostel.json
+for v in bash zsh fish nu python3; do for n in t nil; do
+  elate run --keep-going --format json --variant $v --set native=$n "$S"; done; done
+```
+
+Result (Emacs 32): every group passes on all five shells and both backends, except
+`tab` on fish, an xfail: fish's `__fish_paste` deletes control characters, tab included,
+from every paste.
+
+## Evil-surface suites (motions, yank, ESC routing, modes; zsh, TTY)
+
+Four scenarios cover what the operator matrix leaves out.  Every group starts in insert
+state at an empty prompt and uses its own marker text.
+
+```sh
+for s in motions yank escape modes; do
+  elate run --keep-going --format json test/elate/matrix/$s-evil-ghostel.json; done
+```
+
+- `matrix/motions-evil-ghostel.json` -- motions against the terminal cursor: `j-clamp`
+  (`j` never passes the cursor's row, also with a count), `G-gg`, `scrollback-insert`
+  (`k k i` types at the prompt), `caret`, `dollar`.  Text objects and operators with the
+  shell as oracle: `ci"`, `ci'`, `di(`, `dt`, `df`, `d3w`, `cb`, `d^`, `d0`, `yiw` + `p`.
+  `redo` (`C-r` re-deletes nothing and logs "Redo not supported").  Insert-state
+  passthrough: `C-k`, `C-d`, `C-y` after `C-w`, `<delete>`, `C-t`, `C-p`, `<up>`/`<down>`,
+  `C-n`, `C-r` (incremental search), `TAB` (file-name completion).
+- `matrix/yank-evil-ghostel.json` -- text copied from output rows to the prompt: `yiw-p`,
+  `yw-p`, `P`, `p-mid`, `v-y`, `register`, `count`; linewise `yy`, `V-y`, `V-j-y` (the row
+  plus its newline lands in the input, nothing runs before RET); `visual-p`.  Safety:
+  `out-x`/`X`/`dd`/`D`/`dw`/`vd`/`r` on an output row leave the typed command and the row
+  intact, `out-cw`/`out-C` enter insert at the input start; `p-output-row`/`P-output-row`.
+- `matrix/escape-evil-ghostel.json` -- where insert-state ESC goes.  The program is the
+  oracle: a zsh function enters the alternate screen (or stays on the main screen), reads
+  one raw key and prints its byte (`GOT-TAG-27` = ESC arrived, `GOT-TAG-none` = nothing).
+  `main-auto`/`alt-auto`, `alt-to-evil`/`alt-back-auto` (`C-c C-r` inside the app),
+  `main-to-terminal`/`alt-terminal`/`main-evil`, `prefix` (1/2/3 and invalid prefixes),
+  `option` (`evil-ghostel-escape` on a new buffer), `force-normal` (`C-c <escape>`),
+  `alt-standdown`/`prompt-control` (`G` and `j` are plain evil in an alt-screen app).
+- `matrix/modes-evil-ghostel.json` -- `initial-normal`/`initial-emacs`/`initial-insert`
+  (`evil-ghostel-initial-state` on a new buffer), line mode under evil (`line-dw`, `cw`,
+  `x`, `p`, `A`, `I` edit buffer text, RET from insert state sends it; `line-exit` returns
+  to PTY-routed editing), `cursor-shape` (evil's cursor vs DECSCUSR), `mode-toggle`/
+  `mode-toggle-resume` (mode off and on in a live buffer), `dead-shell` (keys after the
+  shell exits signal nothing and write nothing), `two-buffers`.
+
 ## Known xfails (flagged, not fixed — confirmed live on elate 0.11.0)
 
 - **`u` (undo) on `nu` and `python3`** — `evil-ghostel-undo` sends `C-_` (readline/zle
@@ -252,11 +399,16 @@ elate run --keep-going --format json test/elate/matrix/shell-integration-ghostel
 - **`~` (toggle-case) on all shells** — evil-ghostel doesn't remap `~`, so vanilla Evil
   edits the `*ghostel*` render buffer; the next redraw repairs it and the typed input
   is unchanged.
+- **`p-output-row` / `P-output-row`** (yank) — with point on an output row the paste
+  first sends Up arrows, which the shell reads as history recall.
+- **`visual-p`** (yank) — `viw p` appends instead of replacing and stays in visual state.
+- **`cursor-shape`** (modes) — a program's cursor style is not shown in the alternate
+  screen; evil's cursor refresh resets it.
 
 Each is marked `expect: "fail"` so a regression elsewhere still shows red and a future
 fix shows **XPASS**. Everything else passed on bash/zsh/fish/nu (incl. `a X s S p P`,
 dot-repeat, and the `C-w`/`C-u`/`C-a`/`C-e` insert passthrough); python3 covers the
-subset that maps cleanly to REPL expressions (`i a A I x 2dw dd cc r a X s` + `u` xfail).
+subset that maps cleanly to REPL expressions (`i a A I 0i x 2dw dd cc r a X s` + `u` xfail).
 
 ## Overrides
 
